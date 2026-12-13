@@ -67,15 +67,19 @@ side effect is the (idempotent, read-only) `SELECT 1` at most once per 10s.
 `SIGTERM` and `SIGINT` both call `Application.shutdown(reason)` (idempotent via `this.shuttingDown`
 guard). Order: stop the evaluation-count flush timer → stop the maintenance timer (`this.maintenance.stop()`)
 → `await this.app.close()` (Fastify stops accepting new connections and drains in-flight requests) →
-flush the evaluation counts → `await this.publisher.close()` (the webhook-out event publisher drains)
-→ `await this.audit.close()` (stops the audit flush timer and sends one last flush of whatever is
-buffered) → `this.db.close()`.
-A force-exit timer of `30_000`ms (`setTimeout(..., 30_000).unref()`) runs in parallel; if shutdown
-hasn't completed by then it logs and calls `process.exit(1)`. `unhandledRejection` triggers the
-same graceful `shutdown('unhandledRejection')` path; `uncaughtException` skips it entirely and
-calls `process.exit(1)` immediately (no drain, no final audit flush).
+flush the evaluation counts → `await this.publisher.close(publisherCloseMs)` (the webhook-out event
+publisher drains for at most one delivery timeout) → `await this.audit.drain({ timeoutMs: AUDIT_DRAIN_MS })`
+(keeps delivering the buffered audit events with backoff until the buffer is empty or the budget is
+spent) → `await this.audit.close()` (one last request per pending batch, no backoff; what still fails
+is lost and logged once) → `this.db.close()`.
+The force-exit timer is derived, not fixed: `Config.forceExitMs` = `WEBHOOK_OUT_TIMEOUT_MS` (5 000, also
+the bound when events are off) + `AUDIT_DRAIN_MS` (5 000) + 5 000 margin = 15 000 ms by default; if
+shutdown hasn't completed by then it logs and calls `process.exit(1)`. `unhandledRejection` runs the
+same graceful steps and exits 1; `uncaughtException` skips them entirely and calls `process.exit(1)`
+immediately (no drain, no final audit flush).
 
-PM2's `kill_timeout` in `ecosystem.config.cjs` is `35000`ms — 5s above the internal 30s force-exit,
+PM2's `kill_timeout` in `ecosystem.config.cjs` is `20000`ms — 5 s above the default force-exit
+(`test/shutdown.test.js` checks that it stays above),
 so PM2's own SIGKILL only fires as a backstop if the process is stuck *after* its own force-exit
 should have already run (the ecosystem file's own comment says as much).
 

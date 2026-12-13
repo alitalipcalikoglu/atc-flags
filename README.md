@@ -103,6 +103,8 @@ Scenario walkthroughs for every feature live in [examples/](examples/README.md).
 
 All settings come from environment variables and are validated at startup. See [.env.example](.env.example). Required: `FLAGS_API_KEYS`.
 
+Shutdown budget: `AUDIT_DRAIN_MS` (default `5000`; `30s` and the other duration forms are accepted) is how long the audit backlog may keep being delivered after SIGTERM. The force-exit budget is `WEBHOOK_OUT_TIMEOUT_MS` (5 000 when events are off) + `AUDIT_DRAIN_MS` + 5 000 = 15 000 ms by default; PM2's `kill_timeout` in `ecosystem.config.cjs` is 20 000 ms and must stay above it. See [docs/READINESS.md](docs/READINESS.md).
+
 ## Security notes
 
 - API keys compared in constant time; per-key rate limit; read/write roles; environment scoping enforced on every endpoint that names an environment, including what a flag object reveals.

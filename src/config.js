@@ -20,6 +20,7 @@ export class Config {
     this.trustProxy = v.trustProxy;
     this.tls = v.tls;
     this.audit = v.audit;
+    this.auditDrainMs = v.auditDrainMs;
     this.webhookOut = v.webhookOut;
     this.bodyLimit = v.bodyLimit;
     this.dbPath = v.dbPath;
@@ -34,6 +35,21 @@ export class Config {
     this.actorSigningKey = v.actorSigningKey;
     Object.freeze(this);
   }
+
+  /** Room for the close calls (server, evaluation flush, database) after the longest operation and the audit drain. */
+  static SHUTDOWN_MARGIN_MS = 5_000;
+  /** How long the event publisher may keep delivering at shutdown when no webhook-out target sets its own timeout. */
+  static PUBLISHER_CLOSE_MS = 5_000;
+
+  /** Bound on the event publisher's drain at shutdown: one delivery timeout. */
+  get publisherCloseMs() { return this.webhookOut?.timeoutMs ?? Config.PUBLISHER_CLOSE_MS; }
+
+  /**
+   * Force-exit budget of a graceful shutdown: requests are database-only and fast, so the longest
+   * in-flight operation is an event delivery to atc-webhook-out (`publisherCloseMs`); then the audit
+   * drain budget and a margin for the close calls. PM2's `kill_timeout` must exceed it.
+   */
+  get forceExitMs() { return this.publisherCloseMs + this.auditDrainMs + Config.SHUTDOWN_MARGIN_MS; }
 
   /**
    * @param {NodeJS.ProcessEnv} [env]
@@ -59,6 +75,7 @@ export class Config {
       trustProxy: r.boolean('TRUST_PROXY', false),
       tls: certPath ? { certPath, keyPath } : null,
       audit: parseAudit(r),
+      auditDrainMs: r.duration('AUDIT_DRAIN_MS', 5_000, { min: 0, max: 60_000 }),
       webhookOut: EventPublisher.parseEnv(r, ConfigError),
       bodyLimit: r.integer('BODY_LIMIT', 65_536, { min: 1_024 }),
       dbPath: r.optional('DB_PATH') || './data/flags.db',
