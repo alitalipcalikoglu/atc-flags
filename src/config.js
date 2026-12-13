@@ -1,3 +1,4 @@
+import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { ConfigError, EnvReader, parseApiKeys, parseAudit } from '@atc-web/atc-service-core/config';
 import { EventPublisher } from './events/event-publisher.js';
 
@@ -52,7 +53,7 @@ export class Config {
     if (actorSigningKey && actorSigningKey.length < Config.MIN_SECRET_LENGTH) throw new ConfigError(`ACTOR_SIGNING_KEY must be at least ${Config.MIN_SECRET_LENGTH} characters`);
 
     return new Config({
-      port: r.integer('PORT', 3007, { min: 0, max: 65535 }),
+      port: r.port('PORT', 3007),
       host: r.optional('HOST') || '0.0.0.0',
       logLevel: r.optional('LOG_LEVEL') || 'info',
       trustProxy: r.boolean('TRUST_PROXY', false),
@@ -89,13 +90,13 @@ export class Config {
   }
 
   /**
-   * Parse `id:secret[:role[:env+env]]`. Role defaults to `readwrite`, environments to all.
+   * Parse `id:secret[:role[:env+env]]`. Role (the platform scheme, core `ApiKeyAuth.ROLES`) defaults to `readwrite`, environments to all.
    * @param {string} raw
    * @param {string[]} environments
    * @returns {ApiKey[]}
    */
   static #parseApiKeys(raw, environments) {
-    return parseApiKeys(raw, 'FLAGS_API_KEYS', { roles: ['read', 'write', 'readwrite'], scopeValidate: (e) => environments.includes(e), scopeNoun: 'environment', minSecretLength: Config.MIN_SECRET_LENGTH, roleErrorMessage: () => 'must be read, write or readwrite' })
+    return parseApiKeys(raw, 'FLAGS_API_KEYS', { roles: [...CoreApiKeyAuth.ROLES], scopeValidate: (e) => environments.includes(e), scopeNoun: 'environment', minSecretLength: Config.MIN_SECRET_LENGTH })
       .map(({ id, secret, role, scopes }) => ({ id, secret, role: /** @type {KeyRole} */ (role), envs: scopes }));
   }
 }

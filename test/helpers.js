@@ -17,6 +17,8 @@ export const PROD_KEY = 'p'.repeat(40);
 export function testEnv(overrides = {}) {
   return {
     PORT: '0',
+    ALLOW_EPHEMERAL_PORT: 'true',
+    ALLOW_INSECURE_URLS: 'true',
     FLAGS_API_KEYS: `console:${RW_KEY},dashboard:${READ_KEY}:read,deployer:${WRITE_KEY}:write,mobile:${PROD_KEY}:read:prod`,
     DB_PATH: ':memory:',
     LOG_LEVEL: 'silent',

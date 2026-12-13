@@ -41,7 +41,7 @@ npm run typecheck
 - **Rollout buckets** are `SHA-256(flagSalt:userId) mod 10000`: stable per user, raising the percentage never removes anyone, `reshuffle` draws new buckets.
 - **Rules** match `userIds`, `emails` (case-insensitive) and `attrs` (every listed attribute must match), in order.
 - **Versions**: each state has a version; each environment has a counter bumped by any change, exposed as the snapshot `ETag` and the `X-Flags-Version` header.
-- **Keys** are `id:secret[:role[:envs]]`: roles `read` / `write` / `readwrite`; an environment scope hides and protects every other environment.
+- **Keys** are `id:secret[:role[:envs]]`: roles `read` / `write` / `readwrite` (default) / `admin` (the platform scheme; `admin` does everything `readwrite` does); an environment scope hides and protects every other environment. A key without the role gets `403 FORBIDDEN` before the body is validated.
 - **History** records every write with actor, before and after.
 
 ## Boundaries
@@ -74,7 +74,7 @@ Errors are JSON: `{ "error": { "code", "message", "details?" } }`.
 | GET | `/v1/stats` | read | Flag counts, per environment: version, enabled count, evaluations over the lifetime of the database. |
 | GET | `/metrics` | read | Prometheus text. |
 
-Error codes: `FLAG_NOT_FOUND`, `FLAG_EXISTS`, `UNKNOWN_ENV`, `INVALID_VALUE`, `INVALID_RULE`, `VALUE_TOO_LARGE`, `INVALID_CURSOR`, `VALIDATION_FAILED`, `UNAUTHORIZED`, `FORBIDDEN`, `ACTOR_REQUIRED`, `ACTOR_SIGNATURE_INVALID`, `CHANGE_NOT_FOUND`, `SELF_APPROVAL`, `CHANGE_STALE`, `CHANGE_CLOSED`, `RATE_LIMITED`.
+Error codes: `VALIDATION_FAILED`, `INVALID_VALUE`, `INVALID_RULE`, `INVALID_CURSOR`, `ACTOR_REQUIRED` (400); `UNAUTHORIZED` (401); `FORBIDDEN`, `ACTOR_SIGNATURE_INVALID`, `SELF_APPROVAL` (403); `FLAG_NOT_FOUND`, `UNKNOWN_ENV`, `CHANGE_NOT_FOUND`, `NOT_FOUND` (404); `FLAG_EXISTS`, `CHANGE_STALE`, `CHANGE_CLOSED`, `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS` (409); `VALUE_TOO_LARGE` (413); `RATE_LIMITED` (429). Full contract: [openapi.yaml](openapi.yaml).
 
 ### From a backend
 

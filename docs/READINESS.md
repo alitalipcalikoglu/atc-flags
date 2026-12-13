@@ -29,7 +29,7 @@ Engine: SQLite via `node:sqlite`'s `DatabaseSync` (`src/db.js`), WAL journal mod
 NORMAL`, `busy_timeout = 5000`, foreign keys on. File location: `DB_PATH`, default
 `./data/flags.db` (Docker image sets `/data/flags.db` with `/data` as a declared volume).
 
-Schema (one migration block today, `Database.MIGRATIONS[0]`):
+Schema (3 migrations in `Database.MIGRATIONS`: v1 the base tables below, v2 the `changes` table of the two-person rule, v3 its rebuild as `changes_v2` so flag-level actions go through approval too):
 - `atc-flags` — one row per flag key: `key` (PK), `kind`, `description`, `tags` (JSON array), `archived`,
   `rollout_salt`, `created_by`, `created_at`, `updated_at`.
 - `flag_envs` — one row per (flag, environment): `key`, `env`, `enabled`, `value`, `off_value`,
@@ -37,16 +37,18 @@ Schema (one migration block today, `Database.MIGRATIONS[0]`):
   `flag_envs_env(env)`.
 - `env_versions` — one row per environment: `env` (PK), `version`, bumped on every write to that
   environment (the snapshot `ETag` / `X-Flags-Version` source).
+- `eval_counts` — lifetime evaluation counts per environment, flushed from memory every few seconds.
 - `history` — append-only change log: `id` (autoincrement PK), `key`, `env`, `action`, `actor`,
   `before`, `after` (JSON), `at`; indexes `history_key(key, id DESC)` and `history_at(at)`.
+- `changes` (v3 shape) — pending, approved and rejected changes of the two-person rule: the proposed
+  action and payload, requester, approver, state, timestamps and the expected version.
 
 Migration mechanism: `Database.MIGRATIONS` is an ordered array of SQL blocks; on open, `#migrate()`
 reads `PRAGMA user_version`, and runs every migration from that point forward, each inside its own
 `BEGIN`/`COMMIT` (rolled back on error), bumping `user_version` after each. Fresh install: no file
 exists, `DatabaseSync` creates it, `user_version` starts at 0, all migrations run. Upgrade: only
-migrations beyond the stored `user_version` run — today there is exactly one, so an "upgrade" from
-a nonexistent state and a fresh install do the same thing; there is no rollback/down-migration
-mechanism.
+migrations beyond the stored `user_version` run; a database with data is snapshotted before the first
+pending one. There is no rollback/down-migration mechanism.
 
 ## Health endpoint
 `GET /health` returns `{ status: 'ok' }` unconditionally — no dependency check, no I/O, cannot be
@@ -57,15 +59,17 @@ slow or fail while the process is otherwise alive and the event loop is not bloc
 `GET /ready` calls `this.db.ping()` (`SELECT 1`), cached for `FlagsApi.READY_CACHE_MS = 10_000`ms
 (`this.readyCache`): a poll within that window returns the cached result without touching the
 database. On a stale cache it re-pings synchronously; a throw (e.g. the connection is unusable)
-sets the cache to `{ ok: false, error }` and the route replies `503 { status: 'unavailable', error }`.
+sets the cache to `{ ok: false, error }` and the route replies `503 { status: 'unavailable', error: 'a dependency is not ready' }`; the real error goes to the log only, since the route needs no credentials.
 Safe to poll at any interval: it never mutates state, never discards in-flight work, and its only
 side effect is the (idempotent, read-only) `SELECT 1` at most once per 10s.
 
 ## Graceful shutdown
 `SIGTERM` and `SIGINT` both call `Application.shutdown(reason)` (idempotent via `this.shuttingDown`
-guard). Order: stop the maintenance timer (`this.maintenance.stop()`) → `await this.app.close()`
-(Fastify stops accepting new connections and drains in-flight requests) → `await this.audit.close()`
-(stops the audit flush timer and sends one last flush of whatever is buffered) → `this.db.close()`.
+guard). Order: stop the evaluation-count flush timer → stop the maintenance timer (`this.maintenance.stop()`)
+→ `await this.app.close()` (Fastify stops accepting new connections and drains in-flight requests) →
+flush the evaluation counts → `await this.publisher.close()` (the webhook-out event publisher drains)
+→ `await this.audit.close()` (stops the audit flush timer and sends one last flush of whatever is
+buffered) → `this.db.close()`.
 A force-exit timer of `30_000`ms (`setTimeout(..., 30_000).unref()`) runs in parallel; if shutdown
 hasn't completed by then it logs and calls `process.exit(1)`. `unhandledRejection` triggers the
 same graceful `shutdown('unhandledRejection')` path; `uncaughtException` skips it entirely and

@@ -823,7 +823,15 @@ components:
           type: object
           required: [code, message]
           properties:
-            code: { type: string, description: "Stable machine-readable error code, e.g. FLAG_NOT_FOUND." }
+            code:
+              type: string
+              description: >-
+                Stable machine-readable error code: `VALIDATION_FAILED`, `INVALID_VALUE`, `INVALID_RULE`,
+                `INVALID_CURSOR`, `ACTOR_REQUIRED` (400); `UNAUTHORIZED` (401); `FORBIDDEN`,
+                `ACTOR_SIGNATURE_INVALID`, `SELF_APPROVAL` (403); `FLAG_NOT_FOUND`, `UNKNOWN_ENV`,
+                `CHANGE_NOT_FOUND`, `NOT_FOUND` (unknown route, 404); `FLAG_EXISTS`, `CHANGE_STALE`,
+                `CHANGE_CLOSED`, `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS` (409); `VALUE_TOO_LARGE`
+                (413); `RATE_LIMITED` (429).
             message: { type: string }
             details: { description: "Present on some errors; shape varies by code." }
 

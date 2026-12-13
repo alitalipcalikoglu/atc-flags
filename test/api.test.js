@@ -180,3 +180,13 @@ test('GET /v1/evaluate bounds attrs.* like the POST form; a wrong role is 403 be
   res = await app.inject({ method: 'POST', url: '/v1/flags', payload: { nonsense: true }, headers: bearer(READ_KEY) });
   assert.equal(res.statusCode, 403, 'role before validation');
 });
+
+test('contract: the role check runs before validation (403 beats 400); an admin key writes', async (t) => {
+  const ADMIN_KEY = 'z'.repeat(40);
+  const { app } = await buildApp({ FLAGS_API_KEYS: `console:${RW_KEY},dashboard:${READ_KEY}:read,ops:${ADMIN_KEY}:admin` });
+  t.after(() => app.close());
+  const broken = await app.inject({ method: 'POST', url: '/v1/flags', headers: bearer(READ_KEY), payload: { nonsense: true } });
+  assert.deepEqual([broken.statusCode, broken.json().error.code], [403, 'FORBIDDEN'], 'a read key with a broken body is a permission error first');
+  assert.equal((await app.inject({ method: 'POST', url: '/v1/flags', headers: bearer(ADMIN_KEY), payload: { nonsense: true } })).statusCode, 400, 'the admin key passes the role check and fails validation');
+  assert.equal((await app.inject({ url: '/v1/nope', headers: bearer(READ_KEY) })).json().error.code, 'NOT_FOUND');
+});
