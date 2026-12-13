@@ -418,7 +418,13 @@ paths:
     patch:
       operationId: atc-flags.segments.patch
       summary: Patch a segment
-      description: Replaces `rules` and/or `description`. A rule change bumps every environment's version counter, so evaluation and snapshots pick it up at once. Unscoped `write`-capable key.
+      description: >
+        Replaces `rules` and/or `description`. A rule change bumps every environment's version counter, so
+        evaluation and snapshots pick it up at once. Unscoped `write`-capable key. With `PROTECTED_ENVS`, a
+        `rules` change to a segment that any flag rule references (`usedBy` non-empty) is not applied: it
+        becomes a change request of kind `segment` against the first protected environment (`202`), approved
+        by a second person like a flag-level change; a body that mixes `description` into such a request is
+        refused (`400 INVALID_VALUE`). Descriptions, and segments nobody references, change at once.
       tags: [segments]
       x-stack-visibility: authenticated
       requestBody:
@@ -428,6 +434,11 @@ paths:
             schema: { $ref: "#/components/schemas/PatchSegmentBody" }
       responses:
         "200": { description: "Updated segment.", content: { application/json: { schema: { type: object, required: [segment], properties: { segment: { $ref: "#/components/schemas/Segment" } } } } } }
+        "202":
+          description: Protected environments and a referenced segment — a `segment` change request was stored; nothing changed yet.
+          content:
+            application/json:
+              schema: { type: object, required: [change], properties: { change: { $ref: "#/components/schemas/Change" } } }
         "400": { $ref: "#/components/responses/ValidationOrInvalidValue" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -500,8 +511,8 @@ paths:
         When the signature carries the person's role (`r=<role>`), that role must satisfy `APPROVER_ROLE` too,
         so a console viewer cannot approve through the console's admin key (`403 APPROVER_ROLE_REQUIRED`).
         Decision and applied state commit together. A request whose environment changed after it was made —
-        a state change, or an archive/reshuffle/prerequisite change of the flag — is closed as stale with a
-        history row (`409 CHANGE_STALE`); one past its `expiresAt` (`APPROVAL_TTL_HOURS`) is closed as
+        a state change, or an archive/reshuffle/prerequisite change of the flag; for a `segment` change, any
+        edit of the segment — is closed as stale with a history row (`409 CHANGE_STALE`); one past its `expiresAt` (`APPROVAL_TTL_HOURS`) is closed as
         expired (`409 CHANGE_EXPIRED`).
       tags: [changes]
       x-stack-visibility: authenticated
@@ -510,7 +521,7 @@ paths:
           description: Applied.
           content:
             application/json:
-              schema: { type: object, properties: { change: { $ref: "#/components/schemas/Change" }, env: { type: string }, state: { $ref: "#/components/schemas/EnvironmentState" } } }
+              schema: { type: object, properties: { change: { $ref: "#/components/schemas/Change" }, env: { type: string }, state: { oneOf: [{ $ref: "#/components/schemas/EnvironmentState" }, { type: "null" }], description: "null after a delete or a segment change." } } }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "400": { description: "`ACTOR_REQUIRED`: a key in ACTOR_KEYS sent no X-Actor.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "403": { description: "`FORBIDDEN` (also an environment-scoped key approving a delete), `APPROVER_ROLE_REQUIRED` (key or signed person below `APPROVER_ROLE`), `SELF_APPROVAL` (the same person, through any key, cannot approve their own request) or `ACTOR_SIGNATURE_INVALID` (X-Actor without a valid, fresh X-Actor-Signature under ACTOR_SIGNING_KEY).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
@@ -975,8 +986,8 @@ components:
         id: { type: string }
         key: { type: string }
         env: { type: string }
-        kind: { type: string, enum: [update, copy, flag] }
-        payload: { type: object, description: "The environment patch; for a copy `{ from, fromVersion, state }` — the source as it was when requested, which is what approval applies; for a flag-level change `{ archived?, reshuffle?, prerequisites?, delete? }`, applied to every environment on approval." }
+        kind: { type: string, enum: [update, copy, flag, segment], description: "`segment`: a rule change to a segment that flag rules reference (`key` is then the segment key, `env` the first protected environment)." }
+        payload: { type: object, description: "The environment patch; for a copy `{ from, fromVersion, state }` — the source as it was when requested, which is what approval applies; for a flag-level change `{ archived?, reshuffle?, prerequisites?, delete? }`, applied to every environment on approval; for a segment change `{ rules }`." }
         status: { type: string, enum: [pending, approved, rejected, expired], description: "`expired`: nobody decided within `APPROVAL_TTL_HOURS`; closed by the sweep or at the first decision attempt, `decidedBy` null." }
         requestedBy: { type: string }
         requestedAt: { type: string, format: date-time }

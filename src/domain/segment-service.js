@@ -35,6 +35,15 @@ export class SegmentService {
     this.publisher = publisher ?? { publish: () => false };
   }
 
+  /**
+   * Run inside the caller's open transaction when there is one (a change approval wraps the decision
+   * and the applied rules in one), else open our own.
+   * @template T @param {() => T} fn @returns {T}
+   */
+  #tx(fn) {
+    return this.db.inTransaction ? fn() : this.db.transaction(fn);
+  }
+
   /** History rows of segments live under `segment:<key>`, apart from flag keys. @param {string} key */
   static historyKey(key) {
     return `segment:${key}`;
@@ -49,7 +58,7 @@ export class SegmentService {
     if (!FlagService.KEY.test(input.key) || input.key.length > 80) throw new FlagError('INVALID_VALUE', 'key must be lower-case segments separated by . - or _, at most 80 characters', { where: 'key' });
     if (this.segments.exists(input.key)) throw new FlagError('SEGMENT_EXISTS', `segment "${input.key}" already exists`);
     const rules = this.check.segmentRules(input.rules ?? []);
-    const row = this.db.transaction(() => {
+    const row = this.#tx(() => {
       const created = this.segments.insert({ key: input.key, description: input.description ?? '', rules: JSON.stringify(rules), created_by: actor, created_at: now, updated_by: actor, updated_at: now });
       this.#bump();
       this.history.record({ key: SegmentService.historyKey(input.key), action: 'segment.create', actor, after: SegmentService.#meta(created) }, now);
@@ -77,7 +86,7 @@ export class SegmentService {
     const next = { ...row, updated_by: actor, updated_at: now };
     if (patch.description !== undefined) next.description = patch.description;
     if (patch.rules !== undefined) next.rules = JSON.stringify(this.check.segmentRules(patch.rules));
-    const saved = this.db.transaction(() => {
+    const saved = this.#tx(() => {
       const updated = this.segments.update(next);
       if (next.rules !== row.rules) this.#bump();
       this.history.record({ key: SegmentService.historyKey(key), action: 'segment.update', actor, before: SegmentService.#meta(row), after: SegmentService.#meta(updated) }, now);
@@ -96,7 +105,7 @@ export class SegmentService {
     const row = this.get(key);
     const flags = this.flags.referencing(key);
     if (flags.length) throw new FlagError('SEGMENT_IN_USE', `segment "${key}" is referenced by rules of ${flags.join(', ')}`, { flags });
-    this.db.transaction(() => {
+    this.#tx(() => {
       this.segments.remove(key);
       this.history.record({ key: SegmentService.historyKey(key), action: 'segment.delete', actor, before: SegmentService.#meta(row) }, now);
     });

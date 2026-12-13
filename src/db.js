@@ -144,5 +144,29 @@ export class Database extends CoreDatabase {
     CREATE INDEX changes_flag ON changes (flag_key, requested_at DESC);
     CREATE INDEX changes_expiry ON changes (status, expires_at);
     `,
+    `
+    -- Segment rule changes are reviewed too when a flag rule references the segment (kind 'segment'); the CHECK widens by rebuild.
+    CREATE TABLE changes_v4 (
+      id            TEXT PRIMARY KEY,
+      flag_key      TEXT NOT NULL,
+      env           TEXT NOT NULL,
+      kind          TEXT NOT NULL CHECK (kind IN ('update', 'copy', 'flag', 'segment')),
+      payload       TEXT NOT NULL,
+      base_updated  INTEGER NOT NULL,
+      status        TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'expired')),
+      requested_by  TEXT NOT NULL,
+      requested_at  INTEGER NOT NULL,
+      expires_at    INTEGER,
+      decided_by    TEXT,
+      decided_at    INTEGER,
+      note          TEXT
+    );
+    INSERT INTO changes_v4 SELECT id, flag_key, env, kind, payload, base_updated, status, requested_by, requested_at, expires_at, decided_by, decided_at, note FROM changes;
+    DROP TABLE changes;
+    ALTER TABLE changes_v4 RENAME TO changes;
+    CREATE INDEX changes_status ON changes (status, requested_at DESC);
+    CREATE INDEX changes_flag ON changes (flag_key, requested_at DESC);
+    CREATE INDEX changes_expiry ON changes (status, expires_at);
+    `,
   ];
 }

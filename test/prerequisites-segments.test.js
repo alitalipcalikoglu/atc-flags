@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Evaluator } from '../src/domain/evaluator.js';
-import { PROD_KEY, READ_KEY, RW_KEY, bearer, buildApp, testService } from './helpers.js';
+import { ACTOR_SIGNING_KEY, PROD_KEY, READ_KEY, RW_KEY, actorHeaders, bearer, buildApp, testService } from './helpers.js';
 
 const json = (/** @type {import('light-my-request').Response} */ r) => JSON.parse(r.body);
 
@@ -154,4 +154,60 @@ test('multivariate: weights and kinds are checked, buckets are sticky and indepe
   assert.equal(JSON.parse(service.copyEnv('cta', 'staging', 'dev', 'k').variations).length, 2);
   // the variation bucket is its own hash
   assert.notEqual(Evaluator.variationBucket('s', 'u1'), Evaluator.bucket('s', 'u1'));
+});
+
+test('segments under PROTECTED_ENVS: rule changes to a referenced segment are reviewed; unreferenced segments and descriptions change at once', async (t) => {
+  const { app } = await buildApp({ PROTECTED_ENVS: 'prod', ACTOR_KEYS: 'console', ACTOR_SIGNING_KEY });
+  t.after(() => app.close());
+  const call = (/** @type {string} */ method, /** @type {string} */ url, /** @type {any} */ payload = undefined, person = 'ada') => app.inject({ method: /** @type {any} */ (method), url, payload, headers: { ...bearer(RW_KEY), ...actorHeaders(person), ...(payload === undefined ? {} : { 'content-type': 'application/json' }) } });
+  const rules = (/** @type {string[]} */ emails) => [{ id: 'team', match: { emails } }];
+  assert.equal((await call('POST', '/v1/segments', { key: 'beta', rules: rules(['ada@x.com']) })).statusCode, 201);
+  assert.equal((await call('POST', '/v1/segments', { key: 'unused', rules: rules(['x@x.com']) })).statusCode, 201);
+  assert.equal((await call('POST', '/v1/flags', { key: 'pay.fast', kind: 'boolean' })).statusCode, 201);
+  // the rule referencing the segment is itself a reviewed prod change
+  let res = await call('PATCH', '/v1/flags/pay.fast/envs/prod', { enabled: true, percentage: 0, rules: [{ id: 'beta', segment: 'beta', value: true }] });
+  assert.equal(res.statusCode, 202);
+  assert.equal((await call('POST', `/v1/changes/${json(res).change.id}/approve`, {}, 'grace')).statusCode, 200);
+  // not referenced: direct; description only: direct
+  assert.equal((await call('PATCH', '/v1/segments/unused', { rules: rules(['y@x.com']) })).statusCode, 200);
+  assert.equal((await call('PATCH', '/v1/segments/beta', { description: 'Beta testers' })).statusCode, 200);
+  // referenced: a rule change becomes a change request; mixing in the description is refused
+  assert.equal(json(await call('PATCH', '/v1/segments/beta', { description: 'x', rules: rules(['eve@x.com']) })).error.code, 'INVALID_VALUE');
+  res = await call('PATCH', '/v1/segments/beta', { rules: rules(['eve@x.com']) });
+  assert.equal(res.statusCode, 202, res.body);
+  const change = json(res).change;
+  assert.deepEqual([change.kind, change.key, change.env, change.payload.rules[0].match.emails, change.status], ['segment', 'beta', 'prod', ['eve@x.com'], 'pending']);
+  assert.deepEqual(json(await call('GET', '/v1/segments/beta')).segment.rules[0].match.emails, ['ada@x.com'], 'nothing changed yet');
+  const evaluate = async (/** @type {string} */ email) => json(await call('POST', '/v1/evaluate', { env: 'prod', context: { email }, keys: ['pay.fast'], details: true })).flags['pay.fast'].reason;
+  assert.equal(await evaluate('eve@x.com'), 'excluded');
+  assert.equal(json(await call('POST', `/v1/changes/${change.id}/approve`, {}, 'ada')).error.code, 'SELF_APPROVAL');
+  // a direct delete of a referenced segment is refused as before
+  assert.equal(json(await call('DELETE', '/v1/segments/beta')).error.code, 'SEGMENT_IN_USE');
+  // a second person applies it; the segment version moves and the referencing rule follows
+  res = await call('POST', `/v1/changes/${change.id}/approve`, {}, 'grace');
+  assert.deepEqual([res.statusCode, json(res).change.status, json(res).state], [200, 'approved', null], res.body);
+  const seg = json(await call('GET', '/v1/segments/beta')).segment;
+  assert.deepEqual([seg.rules[0].match.emails, seg.version, seg.usedBy], [['eve@x.com'], 3, ['pay.fast']]);
+  assert.equal(await evaluate('eve@x.com'), 'rule');
+  // a request made against an older segment version is stale
+  const first = json(await call('PATCH', '/v1/segments/beta', { rules: rules(['a@x.com']) })).change;
+  const second = json(await call('PATCH', '/v1/segments/beta', { rules: rules(['b@x.com']) })).change;
+  assert.equal((await call('POST', `/v1/changes/${second.id}/approve`, {}, 'grace')).statusCode, 200);
+  res = await call('POST', `/v1/changes/${first.id}/approve`, {}, 'grace');
+  assert.deepEqual([res.statusCode, json(res).error.code], [409, 'CHANGE_STALE']);
+  const list = json(await call('GET', '/v1/changes?status=rejected')).items;
+  assert.match(list[0].note, /segment changed/);
+  const history = json(await call('GET', '/v1/history')).items.filter((/** @type {any} */ h) => h.key === 'segment:beta').map((/** @type {any} */ h) => h.action);
+  assert.ok(history.includes('change.requested') && history.includes('change.rejected') && history.includes('segment.update'));
+});
+
+test('segments without PROTECTED_ENVS: rule changes to a referenced segment apply at once', async (t) => {
+  const { app } = await buildApp();
+  t.after(() => app.close());
+  const headers = bearer(RW_KEY);
+  await app.inject({ method: 'POST', url: '/v1/segments', headers, payload: { key: 'beta', rules: [{ id: 't', match: { emails: ['a@x.com'] } }] } });
+  await app.inject({ method: 'POST', url: '/v1/flags', headers, payload: { key: 'f', kind: 'boolean' } });
+  assert.equal((await app.inject({ method: 'PATCH', url: '/v1/flags/f/envs/prod', headers, payload: { rules: [{ id: 'b', segment: 'beta', value: true }] } })).statusCode, 200);
+  const res = await app.inject({ method: 'PATCH', url: '/v1/segments/beta', headers, payload: { rules: [{ id: 't', match: { emails: ['b@x.com'] } }] } });
+  assert.deepEqual([res.statusCode, json(res).segment.version], [200, 2]);
 });

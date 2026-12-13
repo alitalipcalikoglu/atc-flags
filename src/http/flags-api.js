@@ -52,7 +52,7 @@ export class FlagsApi {
     this.version = version;
     this.logger = logger;
     this.auth = new ApiKeyAuth(config.apiKeys);
-    this.changes = new ChangeRequests({ db, service, protectedEnvs: config.protectedEnvs, ttlMs: config.approvalTtlHours * 3_600_000 });
+    this.changes = new ChangeRequests({ db, service, segments: segmentService, protectedEnvs: config.protectedEnvs, ttlMs: config.approvalTtlHours * 3_600_000 });
   }
 
   /** @returns {Promise<FastifyInstance>} */
@@ -244,7 +244,9 @@ export class FlagsApi {
       return { change: changeView(this.changes.reject(c.id, actor(request), /** @type {{ note?: string }} */ (request.body ?? {}).note ?? null)) };
     });
 
-    // ---- segments (shared by every environment; not reviewed, see README "Security notes")
+    // ---- segments (shared by every environment). With PROTECTED_ENVS a rule change to a segment that any flag
+    // rule references is reviewed like a flag-level change (kind `segment`), so one key cannot retarget a protected
+    // environment through the segment behind its rule. Unreferenced segments and descriptions change at once.
     const seg = this.segmentService;
     const segKey = (/** @type {FastifyRequest} */ r) => /** @type {{ key: string }} */ (r.params).key;
     const segWrite = (/** @type {FastifyRequest} */ r) => { if (r.apiKey.envs) throw new FlagError('FORBIDDEN', 'an environment-scoped key cannot change segments: they apply to every environment'); return actor(r); };
@@ -259,8 +261,14 @@ export class FlagsApi {
       return { items: items.map((row) => Views.segment(row, seg.usedBy(row.key))), nextCursor };
     });
     api.get('/segments/:key', { ...read, schema: { params: Schemas.keyParams } }, async (request) => ({ segment: Views.segment(seg.get(segKey(request)), seg.usedBy(segKey(request))) }));
-    api.patch('/segments/:key', { config: { audit: AuditClient.route('atc-flags.segment.update', (r) => ({ type: 'segment', id: /** @type {any} */ (r.params).key }), (r) => ({ patch: r.body })) }, ...write, schema: { params: Schemas.keyParams, body: Schemas.patchSegment } }, async (request) => {
-      const row = seg.update(segKey(request), /** @type {any} */ (request.body), segWrite(request));
+    api.patch('/segments/:key', { config: { audit: AuditClient.route('atc-flags.segment.update', (r) => ({ type: 'segment', id: /** @type {any} */ (r.params).key }), (r) => ({ patch: r.body })) }, ...write, schema: { params: Schemas.keyParams, body: Schemas.patchSegment } }, async (request, reply) => {
+      const patch = /** @type {{ description?: string, rules?: unknown }} */ (request.body);
+      const who = segWrite(request);
+      if (this.config.protectedEnvs.length && patch.rules !== undefined && seg.usedBy(segKey(request)).length) {
+        if (patch.description !== undefined) throw new FlagError('INVALID_VALUE', 'rules of a referenced segment are reviewed in PROTECTED_ENVS; send the description in a separate request', { where: 'body' });
+        return reply.code(202).send({ change: changeView(this.changes.request(segKey(request), this.config.protectedEnvs[0], 'segment', { rules: patch.rules }, who)) });
+      }
+      const row = seg.update(segKey(request), patch, who);
       return { segment: Views.segment(row, seg.usedBy(row.key)) };
     });
     api.delete('/segments/:key', { config: { audit: AuditClient.route('atc-flags.segment.delete', (r) => ({ type: 'segment', id: /** @type {any} */ (r.params).key })) }, ...write, schema: { params: Schemas.keyParams } }, async (request, reply) => {

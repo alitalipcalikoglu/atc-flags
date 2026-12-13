@@ -29,7 +29,7 @@ Engine: SQLite via `node:sqlite`'s `DatabaseSync` (`src/db.js`), WAL journal mod
 NORMAL`, `busy_timeout = 5000`, foreign keys on. File location: `DB_PATH`, default
 `./data/flags.db` (Docker image sets `/data/flags.db` with `/data` as a declared volume).
 
-Schema (4 migrations in `Database.MIGRATIONS`: v1 the base tables below, v2 the `changes` table of the two-person rule, v3 its rebuild as `changes_v2` so flag-level actions go through approval too, v4 prerequisites, variations, `segments`, `flag_evals` and the `changes` rebuild with `expires_at` and the `expired` status):
+Schema (5 migrations in `Database.MIGRATIONS`: v1 the base tables below, v2 the `changes` table of the two-person rule, v3 its rebuild as `changes_v2` so flag-level actions go through approval too, v4 prerequisites, variations, `segments`, `flag_evals` and the `changes` rebuild with `expires_at` and the `expired` status, v5 the `changes` rebuild that admits the `segment` kind):
 - `flags` — one row per flag key: `key` (PK), `kind`, `description`, `tags` (JSON array), `archived`,
   `rollout_salt`, `prerequisites` (JSON array), `created_by`, `created_at`, `updated_at`.
 - `flag_envs` — one row per (flag, environment): `key`, `env`, `enabled`, `value`, `off_value`,
@@ -44,7 +44,7 @@ Schema (4 migrations in `Database.MIGRATIONS`: v1 the base tables below, v2 the 
 - `eval_counts` — lifetime evaluation counts per environment, flushed from memory every few seconds.
 - `history` — append-only change log: `id` (autoincrement PK), `key`, `env`, `action`, `actor`,
   `before`, `after` (JSON), `at`; indexes `history_key(key, id DESC)` and `history_at(at)`.
-- `changes` (v4 shape) — pending, approved, rejected and expired changes of the two-person rule: the proposed
+- `changes` (v5 shape) — pending, approved, rejected and expired changes of the two-person rule (kinds `update`, `copy`, `flag`, `segment`): the proposed
   action and payload, requester, approver, state, timestamps, `expires_at` and the expected version;
   indexes `changes_status`, `changes_flag`, `changes_expiry`.
 

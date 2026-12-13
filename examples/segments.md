@@ -50,7 +50,15 @@ fcurl -X PATCH $FLAGS/v1/segments/beta-testers -d '{ "rules": [ { "id": "staff",
 
 `rules` replaces the whole list. A rule change bumps every environment's version counter, so evaluation caches and snapshot ETags move at once and every flag that references the segment follows. The response (and `GET /v1/segments/:key`, and every list item) carries `usedBy`: the flags whose rules reference the segment in any environment.
 
-Segment changes are not reviewed under `PROTECTED_ENVS`: editing a segment changes who a protected environment's rule matches right away. Keep the rule the reviewed part and treat segment writes as flag-level writes; they are in history (`GET /v1/history`, keys `segment:<key>`, actions `segment.create|update|delete`) and in the audit log (`atc-flags.segment.*`).
+## Under PROTECTED_ENVS
+
+A segment's rules decide who every referencing rule targets, protected environments included, so with `PROTECTED_ENVS` set a `rules` change to a segment that any flag rule references (`usedBy` non-empty) is not applied; it becomes a change request of kind `segment` (`202`), listed with the other requests under the first protected environment:
+
+```json
+{ "change": { "id": "chg_…", "kind": "segment", "key": "beta-testers", "env": "prod", "payload": { "rules": [ … ] }, "status": "pending", "requestedBy": "console/ada", "expiresAt": "…" } }
+```
+
+A second person with `APPROVER_ROLE` approves it (`POST /v1/changes/:id/approve`, `state` is `null` in the answer); any edit of the segment in between makes the request stale. A body that mixes `description` into such a change is refused (`400`): send the description on its own, it applies at once. Segments nobody references change at once too, and `POST /v1/segments` is never reviewed (a new segment targets nothing until a rule names it, and that rule is the reviewed change). Everything is in history (`GET /v1/history`, keys `segment:<key>`, actions `segment.create|update|delete`, `change.requested|rejected|expired`) and in the audit log (`atc-flags.segment.*`).
 
 ## Deleting
 

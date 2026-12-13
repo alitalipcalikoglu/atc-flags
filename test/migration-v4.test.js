@@ -10,7 +10,7 @@ class V3Database extends Database {
   static MIGRATIONS = Database.MIGRATIONS.slice(0, 3);
 }
 
-test('migration 4: an existing database gains the new columns and tables; old rows read back with defaults', () => {
+test('migrations 4 and 5: an existing database gains the new columns and tables; old rows read back with defaults', () => {
   const dir = mkdtempSync(join(tmpdir(), 'flags-mig4-'));
   const path = join(dir, 'flags.db');
   try {
@@ -23,7 +23,7 @@ test('migration 4: an existing database gains the new columns and tables; old ro
     old.close();
 
     const db = new Database(path);
-    assert.equal(db.schemaVersion, 4);
+    assert.equal(db.schemaVersion, 5);
     const flag = /** @type {any} */ (db.prepare('SELECT prerequisites FROM flags WHERE key = ?').get('legacy'));
     assert.equal(flag.prerequisites, '[]');
     const env = /** @type {any} */ (db.prepare('SELECT variations FROM flag_envs WHERE key = ?').get('legacy'));
@@ -31,8 +31,10 @@ test('migration 4: an existing database gains the new columns and tables; old ro
     const changes = /** @type {any[]} */ (db.prepare('SELECT id, status, expires_at, decided_by, note FROM changes ORDER BY id').all()).map((r) => ({ ...r }));
     assert.deepEqual(changes, [{ id: 'chg_a', status: 'pending', expires_at: null, decided_by: null, note: null }, { id: 'chg_b', status: 'rejected', expires_at: null, decided_by: 'k/bob', note: 'no' }]);
     db.prepare("UPDATE changes SET status = 'expired' WHERE id = 'chg_a'").run();
+    db.prepare("UPDATE changes SET kind = 'segment' WHERE id = 'chg_a'").run();
     assert.throws(() => db.prepare("UPDATE changes SET status = 'bogus' WHERE id = 'chg_a'").run(), /CHECK/);
-    const tables = /** @type {{ name: string }[]} */ (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('segments', 'flag_evals', 'changes', 'changes_v3') ORDER BY name").all()).map((r) => r.name);
+    assert.throws(() => db.prepare("UPDATE changes SET kind = 'bogus' WHERE id = 'chg_a'").run(), /CHECK/);
+    const tables = /** @type {{ name: string }[]} */ (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('segments', 'flag_evals', 'changes', 'changes_v3', 'changes_v4') ORDER BY name").all()).map((r) => r.name);
     assert.deepEqual(tables, ['changes', 'flag_evals', 'segments']);
     const indexes = /** @type {{ name: string }[]} */ (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'changes_%' ORDER BY name").all()).map((r) => r.name);
     assert.deepEqual(indexes, ['changes_expiry', 'changes_flag', 'changes_status']);

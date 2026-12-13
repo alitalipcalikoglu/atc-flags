@@ -7,11 +7,11 @@ import { FlagService } from './flag-service.js';
 /**
  * @typedef {object} ChangeRow
  * @property {string} id
- * @property {string} flag_key
+ * @property {string} flag_key       The flag key; for a `segment` change the segment key.
  * @property {string} env
- * @property {'update'|'copy'|'flag'} kind
- * @property {string} payload        JSON: the env patch; for a copy `{ from, fromVersion, state }`, the source as it was when requested.
- * @property {number} base_updated   version of the environment state when the change was requested (any change bumps it).
+ * @property {'update'|'copy'|'flag'|'segment'} kind
+ * @property {string} payload        JSON: the env patch; for a copy `{ from, fromVersion, state }`, the source as it was when requested; for a segment `{ rules }`.
+ * @property {number} base_updated   version of the environment state (or segment) when the change was requested (any change bumps it).
  * @property {'pending'|'approved'|'rejected'|'expired'} status
  * @property {string} requested_by
  * @property {number} requested_at
@@ -37,10 +37,12 @@ export class ChangeRequests {
    * @param {FlagService} deps.service
    * @param {string[]} deps.protectedEnvs
    * @param {number} [deps.ttlMs]  How long a pending request may wait for a decision.
+   * @param {import('./segment-service.js').SegmentService|null} [deps.segments]  Needed for `segment` changes.
    */
-  constructor({ db, service, protectedEnvs, ttlMs = ChangeRequests.DEFAULT_TTL_MS }) {
+  constructor({ db, service, protectedEnvs, ttlMs = ChangeRequests.DEFAULT_TTL_MS, segments = null }) {
     this.db = db;
     this.service = service;
+    this.segments = segments;
     this.protectedEnvs = protectedEnvs;
     this.ttlMs = ttlMs;
     this.stmt = {
@@ -85,9 +87,10 @@ export class ChangeRequests {
 
   /**
    * Store a change for approval. The payload is validated now (the same checks as applying it).
-   * @param {string} key @param {string} env @param {'update'|'copy'|'flag'} kind @param {Record<string, unknown>} payload @param {string} actor @param {number} [now]
+   * @param {string} key @param {string} env @param {'update'|'copy'|'flag'|'segment'} kind @param {Record<string, unknown>} payload @param {string} actor @param {number} [now]
    */
   request(key, env, kind, payload, actor, now = Date.now()) {
+    if (kind === 'segment') return this.#requestSegment(key, env, payload, actor, now);
     const row = this.service.envState(key, env);
     if (kind === 'update') this.service.validateEnvPatch(key, /** @type {any} */ (payload));
     else if (kind === 'flag') {
@@ -106,6 +109,31 @@ export class ChangeRequests {
       this.service.history.record({ key, env, action: 'change.requested', actor, before: FlagService.state(row), after: { change: id, kind, ...payload } }, now);
     });
     return this.get(id);
+  }
+
+  /**
+   * A segment's rules decide who every environment's referencing rules target, so with PROTECTED_ENVS a
+   * rule change to a referenced segment is reviewed like a flag-level change. The request is pinned to
+   * the segment's version: any edit of the segment meanwhile makes it stale.
+   * @param {string} key @param {string} env @param {Record<string, unknown>} payload @param {string} actor @param {number} now
+   */
+  #requestSegment(key, env, payload, actor, now) {
+    const segments = this.#segments();
+    const seg = segments.get(key);
+    const keys = Object.keys(payload).filter((k) => payload[k] !== undefined);
+    if (keys.length !== 1 || keys[0] !== 'rules') throw new FlagError('INVALID_VALUE', 'a segment change request carries rules only', { where: 'payload' });
+    const rules = segments.check.segmentRules(payload.rules);
+    const id = Ids.create('chg', now);
+    this.db.transaction(() => {
+      this.stmt.insert.run(id, key, env, 'segment', JSON.stringify({ rules }), Number(seg.version), actor, now, now + this.ttlMs);
+      this.service.history.record({ key: `segment:${key}`, env, action: 'change.requested', actor, before: { rules: JSON.parse(seg.rules) }, after: { change: id, kind: 'segment', rules } }, now);
+    });
+    return this.get(id);
+  }
+
+  #segments() {
+    if (!this.segments) throw new FlagError('INVALID_VALUE', 'segments are not available', { where: 'segment' });
+    return this.segments;
   }
 
   /** Actors are `<key>` or `<key>/<person>`; the same person through two ACTOR_KEYS keys is still one person. @param {string} a @param {string} b */
@@ -129,25 +157,30 @@ export class ChangeRequests {
   approve(id, actor, now = Date.now()) {
     const c = this.#pending(id, now);
     if (ChangeRequests.samePerson(c.requested_by, actor)) throw new FlagError('SELF_APPROVAL', 'a change needs the approval of someone other than its requester');
-    const current = this.service.envState(c.flag_key, c.env);
     const payload = JSON.parse(c.payload);
     // The environment's per-flag version moves on every state change and on every flag-level change
-    // (archive, reshuffle); a request made against an older version is not what the approver sees.
+    // (archive, reshuffle); a segment's version on every edit; a request made against an older version
+    // is not what the approver sees.
+    const currentVersion = c.kind === 'segment' ? Number(this.#segments().get(c.flag_key).version) : Number(this.service.envState(c.flag_key, c.env).version);
     const sourceMoved = c.kind === 'copy' && Number(this.service.envState(c.flag_key, payload.from).version) !== payload.fromVersion;
-    if (Number(current.version) !== c.base_updated || sourceMoved) {
-      const note = `stale: the ${sourceMoved ? 'source ' : ''}environment changed after the request`;
+    if (currentVersion !== c.base_updated || sourceMoved) {
+      const what = c.kind === 'segment' ? 'segment' : `${sourceMoved ? 'source ' : ''}environment`;
+      const note = `stale: the ${what} changed after the request`;
       this.db.transaction(() => {
         this.stmt.decide.run('rejected', actor, now, note, id);
-        this.service.history.record({ key: c.flag_key, env: c.env, action: 'change.rejected', actor, before: null, after: { change: id, note } }, now);
+        this.service.history.record({ key: c.kind === 'segment' ? `segment:${c.flag_key}` : c.flag_key, env: c.env, action: 'change.rejected', actor, before: null, after: { change: id, note } }, now);
       });
-      throw new FlagError('CHANGE_STALE', `the ${sourceMoved ? 'source ' : ''}environment changed after this request; it was closed, request the change again`);
+      throw new FlagError('CHANGE_STALE', `the ${what} changed after this request; it was closed, request the change again`);
     }
     const by = `${actor} (approved ${c.id} by ${c.requested_by})`;
     // Decision and applied state commit together: an approval is never recorded without its effect, nor the reverse.
     return this.db.transaction(() => {
       /** @type {import('../types.js').EnvRow|null} */
       let state;
-      if (c.kind === 'flag') {
+      if (c.kind === 'segment') {
+        this.#segments().update(c.flag_key, { rules: payload.rules }, by, now);
+        state = null;
+      } else if (c.kind === 'flag') {
         if (payload.delete) {
           this.closeForFlag(c.flag_key, actor, 'flag deleted', now, id);
           this.service.remove(c.flag_key, by, now);

@@ -30,6 +30,15 @@ curl -s -X POST $FLAGS/v1/changes/chg_…/approve -H "Authorization: Bearer $CON
 
 The `r=<role>` part is optional (a signature over `actor\nkeyId\ntimestamp` alone stays valid). When it is present, approving needs that role to satisfy `APPROVER_ROLE` as well as the key's role: the console signs its admins as `admin` and its viewers as `viewer`, so a viewer cannot approve through the console's admin key (`403 APPROVER_ROLE_REQUIRED`). Other writes ignore the signed role.
 
+## What is reviewed
+
+| Request | Kind | Applied on approval |
+|---|---|---|
+| `PATCH /v1/flags/:key/envs/:env` on a protected environment | `update` | the validated patch |
+| `POST /v1/flags/:key/envs/:from/copy` onto a protected environment | `copy` | the source state as snapshotted at request time |
+| `PATCH /v1/flags/:key` with `archived`, `reshuffle` or `prerequisites`; `DELETE /v1/flags/:key` | `flag` | the flag-level change, in every environment |
+| `PATCH /v1/segments/:key` with `rules` on a segment that flag rules reference | `segment` | the segment's new rules ([segments.md](segments.md)) |
+
 ## Expiry
 
 A pending request that nobody approves or rejects within `APPROVAL_TTL_HOURS` (default 72) expires: status `expired`, `decidedBy` null, note `expired: no decision within 72 h`, a `change.expired` history row. The sweep runs every minute; a lapsed request someone tries to decide between sweeps is closed on the spot and refused with `409 CHANGE_EXPIRED`. Expired requests are listed with `GET /v1/changes?status=expired` and purged with the other decided requests after `HISTORY_RETENTION_DAYS`. `GET /v1/changes` also returns `approvalTtlHours` and `approverRole` so the console can show both.
