@@ -150,3 +150,19 @@ test('evaluation counts are lifetime counters: flushed to the database, added to
   service.flushEvaluations();
   assert.equal(flags.evaluationsOf('prod'), 4, 'an empty flush changes nothing');
 });
+
+test('FlagService: history records the effective enabled state; evaluation counts survive a failed flush', () => {
+  const t = testService({ PROTECTED_ENVS: 'prod' });
+  t.service.create({ key: 'eff.one', kind: 'boolean', enabled: true }, 'k');
+  const created = t.history.list('eff.one', { limit: 1 })[0];
+  assert.deepEqual(JSON.parse(/** @type {string} */ (created.after)).enabledIn, ['dev', 'staging'], 'prod never starts enabled');
+  t.service.evaluate('dev', { userId: 'u1' });
+  t.service.evaluate('dev', { userId: 'u2' });
+  const add = t.flags.addEvaluations.bind(t.flags);
+  t.flags.addEvaluations = () => { throw new Error('busy'); };
+  assert.throws(() => t.service.flushEvaluations(), /busy/);
+  t.flags.addEvaluations = add;
+  assert.equal(t.service.evaluationTotal('dev'), 2, 'nothing lost');
+  t.service.flushEvaluations();
+  assert.deepEqual([t.flags.evaluationsOf('dev'), t.service.evaluationTotal('dev')], [2, 2]);
+});

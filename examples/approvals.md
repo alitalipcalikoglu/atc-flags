@@ -20,9 +20,15 @@ curl -s $FLAGS/v1/changes?status=pending -H "Authorization: Bearer $KEY"
 curl -s -X POST $FLAGS/v1/changes/chg_…/approve -H "Authorization: Bearer $OTHER_KEY"
 ```
 
-`200` with the applied state. The approver must be a different actor than the requester (`403 SELF_APPROVAL`). For a copy the approver needs access to both environments: a key scoped away from the source gets `403 FORBIDDEN`. Actors are API key ids; a key listed in `ACTOR_KEYS` (the admin console) must name the person in `X-Actor` on every write (`400 ACTOR_REQUIRED` otherwise), so two people using the console count as two actors (`console/ada`, `console/grace`) and one person stays one person even through two console keys. The history shows the approver and the request.
+`200` with the applied state. The approver must be a different actor than the requester (`403 SELF_APPROVAL`). For a copy the approver needs access to both environments: a key scoped away from the source gets `403 FORBIDDEN`. Actors are API key ids; a key listed in `ACTOR_KEYS` (the admin console) must name the person in `X-Actor` on every write (`400 ACTOR_REQUIRED` otherwise) and prove it with `X-Actor-Signature: t=<ms>,v1=<hex>` — HMAC-SHA256 of `actor\nkeyId\ntimestamp` under the `ACTOR_SIGNING_KEY` shared with the console, accepted within five minutes (`403 ACTOR_SIGNATURE_INVALID` otherwise) — so two people using the console count as two actors (`console/ada`, `console/grace`) and one person stays one person even through two console keys. The history shows the approver and the request. Approval applies the change and records the decision in one transaction: a failure while applying leaves the request pending.
 
-If the environment — or, for a copy, the source environment — changed after the request was made (another approval, an unprotected path), the approval fails with `409 CHANGE_STALE` and the request is closed: nobody applies something they did not review. Request it again.
+```bash
+# What the console does per request (node):
+#   sig = `t=${now},v1=${hmacSha256(ACTOR_SIGNING_KEY, `${person}\n${keyId}\n${now}`)}`
+curl -s -X POST $FLAGS/v1/changes/chg_…/approve -H "Authorization: Bearer $CONSOLE_KEY" -H "X-Actor: grace" -H "X-Actor-Signature: t=1760000000000,v1=9f2c…"
+```
+
+If the environment — or, for a copy, the source environment — changed after the request was made (another approval, an unprotected path, an approved archive or reshuffle of the flag), the approval fails with `409 CHANGE_STALE` and the request is closed with a `change.rejected` history row: nobody applies something they did not review. Request it again. Deleting a flag closes its other pending requests the same way (`note: flag deleted`); decided requests are purged after `HISTORY_RETENTION_DAYS`.
 
 ## Rejecting
 
@@ -34,6 +40,6 @@ Anyone with a write key may reject, including the requester (withdraw). Closed r
 
 ## Pitfalls
 
-- A new flag starts off in every protected environment even with `enabled: true` (turn it on there through a request). Archiving, reshuffling and deleting touch every environment, so they are requests of kind `flag` (`PATCH /v1/flags/:key {"archived":true}` or `DELETE /v1/flags/:key` answer `202 { change }`) reviewed like a change to the first protected environment; the approver needs access to it. Only `description` and `tags` change at once.
-- Without `ACTOR_KEYS`, everyone using the console is one actor (the console key) and could never approve their colleagues' requests. With it, a leaked console key still cannot play two people: it has to name one, and the name is what the rule compares.
+- A new flag starts off in every protected environment even with `enabled: true` (turn it on there through a request). Archiving, reshuffling and deleting touch every environment, so they are requests of kind `flag` (`PATCH /v1/flags/:key {"archived":true}` or `DELETE /v1/flags/:key` answer `202 { change }`) reviewed like a change to the first protected environment; the approver needs access to it (and a `delete` cannot be approved by an environment-scoped key, as it cannot be requested by one). Only `description` and `tags` change at once, and in their own request: a body that mixes them with `archived`/`reshuffle` is refused with `400 INVALID_VALUE` instead of dropping them.
+- Without `ACTOR_KEYS`, everyone using the console is one actor (the console key) and could never approve their colleagues' requests. With it, the name in `X-Actor` is what the rule compares — and the name counts only with a valid `X-Actor-Signature`, so a leaked console key alone cannot name anyone, let alone play two people; that would take the `ACTOR_SIGNING_KEY` as well, which lives only in the console's environment.
 - Evaluation and snapshots never show pending requests.

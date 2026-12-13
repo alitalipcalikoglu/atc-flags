@@ -166,3 +166,17 @@ test('Maintenance: purges old history rows only', async (t) => {
   m.start(); m.stop();
   assert.equal(m.timer, null);
 });
+
+test('GET /v1/evaluate bounds attrs.* like the POST form; a wrong role is 403 before a malformed body is 400', async (t) => {
+  const { app } = await buildApp();
+  t.after(() => app.close());
+  const many = Array.from({ length: 33 }, (_, i) => `attrs.a${i}=x`).join('&');
+  let res = await app.inject({ method: 'GET', url: `/v1/evaluate?env=dev&${many}`, headers: bearer(READ_KEY) });
+  assert.deepEqual([res.statusCode, res.json().error.code], [400, 'INVALID_VALUE']);
+  res = await app.inject({ method: 'GET', url: '/v1/evaluate?env=dev&attrs.1bad=x', headers: bearer(READ_KEY) });
+  assert.equal(res.statusCode, 400);
+  res = await app.inject({ method: 'GET', url: '/v1/evaluate?env=dev&attrs.plan=pro', headers: bearer(READ_KEY) });
+  assert.equal(res.statusCode, 200);
+  res = await app.inject({ method: 'POST', url: '/v1/flags', payload: { nonsense: true }, headers: bearer(READ_KEY) });
+  assert.equal(res.statusCode, 403, 'role before validation');
+});

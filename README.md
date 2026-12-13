@@ -74,7 +74,7 @@ Errors are JSON: `{ "error": { "code", "message", "details?" } }`.
 | GET | `/v1/stats` | read | Flag counts, per environment: version, enabled count, evaluations over the lifetime of the database. |
 | GET | `/metrics` | read | Prometheus text. |
 
-Error codes: `FLAG_NOT_FOUND`, `FLAG_EXISTS`, `UNKNOWN_ENV`, `INVALID_VALUE`, `INVALID_RULE`, `VALUE_TOO_LARGE`, `INVALID_CURSOR`, `VALIDATION_FAILED`, `UNAUTHORIZED`, `FORBIDDEN`, `RATE_LIMITED`.
+Error codes: `FLAG_NOT_FOUND`, `FLAG_EXISTS`, `UNKNOWN_ENV`, `INVALID_VALUE`, `INVALID_RULE`, `VALUE_TOO_LARGE`, `INVALID_CURSOR`, `VALIDATION_FAILED`, `UNAUTHORIZED`, `FORBIDDEN`, `ACTOR_REQUIRED`, `ACTOR_SIGNATURE_INVALID`, `CHANGE_NOT_FOUND`, `SELF_APPROVAL`, `CHANGE_STALE`, `CHANGE_CLOSED`, `RATE_LIMITED`.
 
 ### From a backend
 
@@ -106,7 +106,7 @@ All settings come from environment variables and are validated at startup. See [
 ## Security notes
 
 - API keys compared in constant time; per-key rate limit; read/write roles; environment scoping enforced on every endpoint that names an environment, including what a flag object reveals.
-- Two-person rule: in `PROTECTED_ENVS` (e.g. `prod`) a state change or a copy onto it is stored as a request (`202`); a different actor approves it, and a request whose environment (or, for a copy, source environment) changed meanwhile is closed as stale; a copy applies the source as snapshotted at request time. Actors are API key ids, or `<key>/<person>` for keys in `ACTOR_KEYS`, which must send `X-Actor` on every write (`400 ACTOR_REQUIRED` without it; the console always does); the same person through two such keys is still one person. A new flag never starts enabled in a protected environment, and archiving, reshuffling or deleting a flag (which touch every environment) are reviewed the same way (`202`, kind `flag`); only descriptions and tags change at once.
+- Two-person rule: in `PROTECTED_ENVS` (e.g. `prod`) a state change or a copy onto it is stored as a request (`202`); a different actor approves it, and a request whose environment (or, for a copy, source environment) changed meanwhile is closed as stale; a copy applies the source as snapshotted at request time. Actors are API key ids, or `<key>/<person>` for keys in `ACTOR_KEYS`, which must send `X-Actor` on every write (`400 ACTOR_REQUIRED` without it; the console always does) together with `X-Actor-Signature` (`t=<ms>,v1=<hex>`, HMAC-SHA256 of `actor\nkeyId\ntimestamp` under the shared `ACTOR_SIGNING_KEY`, good for five minutes; `403 ACTOR_SIGNATURE_INVALID` otherwise), so the console key alone cannot name anyone; the same person through two such keys is still one person. Approval applies the change and records the decision in one transaction; a stale request is closed with a history row. A new flag never starts enabled in a protected environment, and archiving, reshuffling or deleting a flag (which touch every environment) are reviewed the same way (`202`, kind `flag`) and make pending requests of that flag stale; a body that mixes them with `description`/`tags` is refused (`400`), only descriptions and tags change at once. Deleting a flag closes its pending requests. Decided requests are purged after `HISTORY_RETENTION_DAYS`.
 - Values are validated against the flag's kind and capped at `MAX_VALUE_BYTES`; rule lists are bounded; unknown fields rejected; bodies capped at `BODY_LIMIT`.
 - No secrets belong here: every read key can see every value in its environments. Settings are configuration, not credentials.
 - Every write is attributed to the key that made it and kept in history.
@@ -127,7 +127,7 @@ Class-based; dependencies are injected through constructors, `src/application.js
 | `Evaluator` | `src/domain/evaluator.js` | Decision order and rollout buckets |
 | `ValueCheck`, `FlagError` | `src/domain/` | Kind and rule validation, errors |
 | `FlagsApi`, `ApiKeyAuth`, `Schemas`, `Views` | `src/http/` | Fastify routes, roles and scopes, shapes |
-| `Maintenance` | `src/maintenance.js` | Hourly history retention |
+| `Maintenance` | `src/maintenance.js` | Hourly history and decided-change retention |
 
 ## Out of scope by design
 

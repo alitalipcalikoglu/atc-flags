@@ -24,6 +24,7 @@ export class FlagStore {
       updateEnv: db.prepare(`UPDATE flag_envs SET enabled = ?, value = ?, off_value = ?, percentage = ?, rules = ?, version = version + 1, updated_by = ?, updated_at = ? WHERE key = ? AND env = ?`),
       bumpVersion: db.prepare(`INSERT INTO env_versions (env, version) VALUES (?, 1) ON CONFLICT(env) DO UPDATE SET version = version + 1`),
       version: db.prepare(`SELECT version FROM env_versions WHERE env = ?`),
+      bumpFlagEnvs: db.prepare(`UPDATE flag_envs SET version = version + 1, updated_by = ?, updated_at = ? WHERE key = ?`),
       counts: db.prepare(`SELECT COUNT(*) AS total, SUM(archived) AS archived FROM flags`),
       countsByEnv: db.prepare(`SELECT env, SUM(enabled) AS enabled, COUNT(*) AS total FROM flag_envs GROUP BY env`),
       salts: db.prepare(`SELECT key, kind, rollout_salt, archived FROM flags`),
@@ -86,6 +87,15 @@ export class FlagStore {
   /** Bump an environment's version without changing a state (flag deleted / archived). @param {string} env */
   touch(env) {
     this.stmt.bumpVersion.run(env);
+  }
+
+  /**
+   * Bump every environment state of one flag: a flag-level change (archive, reshuffle) alters what an
+   * environment's state means, so pending change requests against it must become stale.
+   * @param {string} key @param {string} actor @param {number} now
+   */
+  bumpFlagEnvs(key, actor, now) {
+    this.stmt.bumpFlagEnvs.run(actor, now, key);
   }
 
   /** Add `n` to an environment's lifetime evaluation count. @param {string} env @param {number} n */

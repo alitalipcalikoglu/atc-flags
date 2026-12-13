@@ -1,6 +1,10 @@
 import { Ids } from '@atc-web/atc-service-core/ids';
 /** JSON Schemas for the HTTP surface. */
 export class Schemas {
+  /** Bounds shared by the POST `context.attrs` schema and the GET `attrs.*` query form. */
+  static ATTRS_MAX = 32;
+  static ATTR_NAME = /^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/;
+
   static key = { type: 'string', pattern: '^[a-z0-9]+([.\\-_][a-z0-9]+)*$', maxLength: 80 };
   static env = { type: 'string', pattern: '^[a-z][a-z0-9-]{0,31}$' };
   static kind = { type: 'string', enum: ['boolean', 'string', 'number', 'json'] };
@@ -47,7 +51,7 @@ export class Schemas {
     type: 'object', additionalProperties: false,
     properties: {
       userId: { type: 'string', minLength: 1, maxLength: 128 }, email: { type: 'string', minLength: 3, maxLength: 254 },
-      attrs: { type: 'object', maxProperties: 32, additionalProperties: { type: 'string', maxLength: 128 }, propertyNames: { pattern: '^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$' } },
+      attrs: { type: 'object', maxProperties: Schemas.ATTRS_MAX, additionalProperties: { type: 'string', maxLength: 128 }, propertyNames: { pattern: Schemas.ATTR_NAME.source } },
     },
   };
   static evaluateBody = Schemas.body(['env'], { env: Schemas.env, context: Schemas.context, keys: { type: 'array', maxItems: 200, items: Schemas.key }, details: { type: 'boolean' } });

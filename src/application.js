@@ -54,7 +54,7 @@ export class Application {
     const api = new FlagsApi({ config, audit: this.audit, publisher: this.publisher, service: this.service, flags: this.flags, history: this.history, db: this.db, version: this.version });
     const app = await api.build();
     this.app = app;
-    this.maintenance = new Maintenance({ history: this.history, log: app.log.child({ component: 'maintenance' }), options: { historyRetentionDays: config.historyRetentionDays } });
+    this.maintenance = new Maintenance({ history: this.history, changes: api.changes, log: app.log.child({ component: 'maintenance' }), options: { historyRetentionDays: config.historyRetentionDays } });
     const { shutdown } = Lifecycle.install({
       forceExitMs: 30_000,
       log: app.log,

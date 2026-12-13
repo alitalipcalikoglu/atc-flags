@@ -4,6 +4,7 @@ import Fastify from 'fastify';
 import { AuditClient } from '@atc-web/atc-service-core/audit';
 import { createErrorHandler, registerInfo, registerOpenApi, registerProbes, registerRequestContext, requestOptions } from '@atc-web/atc-service-core/fastify';
 import { Idempotency } from '@atc-web/atc-service-core/idempotency';
+import { ActorToken } from '../domain/actor-token.js';
 import { FlagError } from '../domain/errors.js';
 import { ApiKeyAuth } from './api-key-auth.js';
 import { ChangeRequests } from '../domain/change-requests.js';
@@ -107,16 +108,22 @@ export class FlagsApi {
       errorResponseBuilder: (_request, context) => Object.assign(new Error(`rate limit exceeded, retry in ${context.after}`), { statusCode: 429, code: 'RATE_LIMITED' }),
     });
     const s = this.service;
-    const read = { preHandler: ApiKeyAuth.require('read') };
-    const write = { preHandler: ApiKeyAuth.require('write') };
+    // Role checks run before validation so a wrong role is 403, not 400 (same placement as scheduler/webhook-out).
+    const read = { preValidation: ApiKeyAuth.require('read') };
+    const write = { preValidation: ApiKeyAuth.require('write') };
     const key = (/** @type {FastifyRequest} */ r) => /** @type {{ key: string }} */ (r.params).key;
     const env = (/** @type {FastifyRequest} */ r) => { const e = /** @type {{ env: string }} */ (r.params).env; s.assertEnv(e); ApiKeyAuth.assertEnv(r.apiKey, e); return e; };
     // A key in ACTOR_KEYS (the console) must name the person acting in X-Actor; the two-person rule compares
-    // people, so such a key without a name could request as the key and approve as a person.
+    // people, so such a key without a name could request as the key and approve as a person. The name is
+    // trusted only with a signature under the shared ACTOR_SIGNING_KEY: the key alone cannot name anyone.
     const actor = (/** @type {FastifyRequest} */ r) => {
       if (!this.config.actorKeys.includes(r.apiKey.id)) return r.apiKey.id;
       const named = r.headers['x-actor'];
       if (typeof named !== 'string' || !/^[A-Za-z0-9._@-]{1,64}$/.test(named)) throw new FlagError('ACTOR_REQUIRED', 'this key is listed in ACTOR_KEYS and must send X-Actor (the person acting)');
+      const signature = r.headers[ActorToken.HEADER];
+      if (!ActorToken.verify(/** @type {string} */ (this.config.actorSigningKey), Array.isArray(signature) ? signature[0] : signature, { actor: named, keyId: r.apiKey.id, now: Date.now() })) {
+        throw new FlagError('ACTOR_SIGNATURE_INVALID', 'X-Actor must be signed with the shared ACTOR_SIGNING_KEY (X-Actor-Signature: t=<ms>,v1=<hmac>) and be no older than five minutes');
+      }
       return `${r.apiKey.id}/${named}`;
     };
     const full = (/** @type {FastifyRequest} */ r, /** @type {string} */ k) => Views.flag(s.get(k), this.flags.envsOf(k).filter((e) => this.#visibleEnvs(r).includes(e.env)));
@@ -147,8 +154,12 @@ export class FlagsApi {
       return this.changes.request(key(r), e, 'flag', payload, actor(r));
     };
     api.patch('/flags/:key', { config: { audit: AuditClient.route('atc-flags.flag.update', (r) => ({ type: 'flag', id: /** @type {any} */ (r.params).key }), (r) => ({ patch: r.body })) }, ...write, schema: { params: Schemas.keyParams, body: Schemas.patchFlag } }, async (request, reply) => {
-      const patch = /** @type {{ archived?: boolean, reshuffle?: boolean }} */ (request.body);
-      if (this.config.protectedEnvs.length && (patch.archived !== undefined || patch.reshuffle)) return reply.code(202).send({ change: Views.change(flagLevelRequest(request, { archived: patch.archived, reshuffle: patch.reshuffle })) });
+      const patch = /** @type {{ archived?: boolean, reshuffle?: boolean, description?: string, tags?: string[] }} */ (request.body);
+      if (this.config.protectedEnvs.length && (patch.archived !== undefined || patch.reshuffle)) {
+        // Only the reviewed fields travel in the request; silently dropping a description or tags sent with them would lose them.
+        if (patch.description !== undefined || patch.tags !== undefined) throw new FlagError('INVALID_VALUE', 'archived and reshuffle are reviewed in PROTECTED_ENVS; send description and tags in a separate request', { where: 'body' });
+        return reply.code(202).send({ change: Views.change(flagLevelRequest(request, { archived: patch.archived, reshuffle: patch.reshuffle })) });
+      }
       s.update(key(request), /** @type {any} */ (request.body), actor(request));
       return { flag: full(request, key(request)) };
     });
@@ -156,7 +167,12 @@ export class FlagsApi {
     api.delete('/flags/:key', { config: { audit: AuditClient.route('atc-flags.flag.delete', (r) => ({ type: 'flag', id: /** @type {any} */ (r.params).key })) }, ...write, schema: { params: Schemas.keyParams } }, async (request, reply) => {
       if (request.apiKey.envs) throw new FlagError('FORBIDDEN', 'an environment-scoped key cannot delete flags');
       if (this.config.protectedEnvs.length) return reply.code(202).send({ change: Views.change(flagLevelRequest(request, { delete: true })) });
-      s.remove(key(request), actor(request));
+      const k = key(request);
+      s.get(k);
+      this.db.transaction(() => {
+        this.changes.closeForFlag(k, actor(request), 'flag deleted', Date.now());
+        s.remove(k, actor(request));
+      });
       return reply.code(204).send();
     });
 
@@ -200,6 +216,8 @@ export class FlagsApi {
     };
     api.post('/changes/:id/approve', { config: { idempotent: true, audit: AuditClient.route('atc-flags.change.approve', (r) => ({ type: 'change', id: /** @type {any} */ (r.params).id })) }, ...write, schema: { params: Schemas.changeParams } }, async (request) => {
       const c = change(request);
+      // Approving a delete deletes the flag in every environment: the same rule as DELETE itself.
+      if (c.kind === 'flag' && request.apiKey.envs && JSON.parse(c.payload).delete) throw new FlagError('FORBIDDEN', 'an environment-scoped key cannot approve the deletion of a flag');
       const r = this.changes.approve(c.id, actor(request));
       return { change: Views.change(r.change), env: c.env, state: r.state ? Views.env(r.state) : null };
     });
@@ -220,7 +238,14 @@ export class FlagsApi {
       const ctx = {};
       if (q.userId) ctx.userId = q.userId;
       if (q.email) ctx.email = q.email;
-      for (const [k, v] of Object.entries(q)) if (k.startsWith('attrs.') && v !== undefined) (ctx.attrs ??= {})[k.slice(6)] = v;
+      // The same bounds as the POST form's `context.attrs` (32 attributes, named like identifiers).
+      const attrs = Object.entries(q).filter(([k, v]) => k.startsWith('attrs.') && v !== undefined);
+      if (attrs.length > Schemas.ATTRS_MAX) throw new FlagError('INVALID_VALUE', `at most ${Schemas.ATTRS_MAX} attrs.* parameters`, { where: 'query' });
+      for (const [k, v] of attrs) {
+        const name = k.slice(6);
+        if (!Schemas.ATTR_NAME.test(name)) throw new FlagError('INVALID_VALUE', `attribute name "${name}" must match ${Schemas.ATTR_NAME.source}`, { where: 'query' });
+        (ctx.attrs ??= {})[name] = /** @type {string} */ (v);
+      }
       return this.#evaluate(reply, request, /** @type {string} */ (q.env), ctx, q.keys ? q.keys.split(',').filter(Boolean) : undefined, q.details === 'true');
     });
 

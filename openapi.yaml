@@ -381,7 +381,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/IdempotencyKeyHeader'
       summary: Approve and apply a change request
-      description: Needs a write key and a different actor than the requester (the console names the person in X-Actor; ACTOR_KEYS). A request whose environment changed after it was made is closed as stale (`409 CHANGE_STALE`).
+      description: Needs a write key and a different actor than the requester (the console names the person in X-Actor and signs it in X-Actor-Signature; ACTOR_KEYS + ACTOR_SIGNING_KEY). Decision and applied state commit together. A request whose environment changed after it was made — a state change, or an archive/reshuffle of the flag — is closed as stale with a history row (`409 CHANGE_STALE`).
       tags: [changes]
       x-stack-visibility: authenticated
       responses:
@@ -392,7 +392,7 @@ paths:
               schema: { type: object, properties: { change: { $ref: "#/components/schemas/Change" }, env: { type: string }, state: { $ref: "#/components/schemas/EnvironmentState" } } }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "400": { description: "`ACTOR_REQUIRED`: a key in ACTOR_KEYS sent no X-Actor.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
-        "403": { description: "`FORBIDDEN` or `SELF_APPROVAL` (the same person, through any key, cannot approve their own request).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "403": { description: "`FORBIDDEN` (also an environment-scoped key approving a delete), `SELF_APPROVAL` (the same person, through any key, cannot approve their own request) or `ACTOR_SIGNATURE_INVALID` (X-Actor without a valid, fresh X-Actor-Signature under ACTOR_SIGNING_KEY).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "404": { description: "`CHANGE_NOT_FOUND`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "409": { description: "`CHANGE_CLOSED` or `CHANGE_STALE`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "429": { $ref: "#/components/responses/RateLimited" }
@@ -988,7 +988,7 @@ components:
         key: { type: string }
         env: { type: [string, "null"], description: "null for flag-level actions (flag.create/update/delete); an environment name for env.update/env.copy." }
         action: { type: string, enum: ["flag.create", "flag.update", "flag.delete", "env.update", "env.copy"] }
-        actor: { type: string, description: "The API key id that made the change." }
+        actor: { type: string, description: "The API key id that made the change, or `<key>/<person>` for a signed console actor." }
         before: { description: "Prior state snapshot, or null when there was none (e.g. flag.create)." }
         after: { description: "New state snapshot, or null when the action removed state (e.g. flag.delete)." }
         at: { type: string, format: date-time }

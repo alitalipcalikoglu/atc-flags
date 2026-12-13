@@ -1,5 +1,6 @@
 import { readServiceVersion } from '@atc-web/atc-service-core/fastify';
 import { Config } from '../src/config.js';
+import { ActorToken } from '../src/domain/actor-token.js';
 import { Database } from '../src/db.js';
 import { FlagService } from '../src/domain/flag-service.js';
 import { ValueCheck } from '../src/domain/value-check.js';
@@ -41,12 +42,23 @@ export function testService(overrides, publisher) {
 /** Fully wired Fastify app. @param {Record<string, string>} [overrides] @param {object} [deps] Extra constructor deps, e.g. an AuditClient. */
 export async function buildApp(overrides, deps = {}) {
   const t = testService(overrides);
-  const app = await new FlagsApi({ ...t, version: readServiceVersion(import.meta.url), ...deps }).build();
+  const api = new FlagsApi({ ...t, version: readServiceVersion(import.meta.url), ...deps });
+  const app = await api.build();
   await app.ready();
-  return { app, ...t };
+  return { app, changes: api.changes, ...t };
 }
 
 /** @param {string} key */
 export function bearer(key) {
   return { authorization: `Bearer ${key}` };
+}
+
+/** The shared actor signing secret tests configure next to ACTOR_KEYS. */
+export const ACTOR_SIGNING_KEY = 's'.repeat(64);
+
+/**
+ * `X-Actor` plus its signature, the way the console sends them. @param {string} person @param {string} [keyId] @param {number} [at]
+ */
+export function actorHeaders(person, keyId = 'console', at = Date.now()) {
+  return { 'x-actor': person, 'x-actor-signature': ActorToken.sign(ACTOR_SIGNING_KEY, { actor: person, keyId, at }) };
 }

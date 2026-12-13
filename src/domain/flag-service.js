@@ -86,11 +86,22 @@ export class FlagService {
       for (const env of this.environments) {
         this.flags.insertEnv({ key: row.key, env, enabled: input.enabled && !this.protectedEnvs.includes(env) ? 1 : 0, value: JSON.stringify(value), off_value: JSON.stringify(offValue), percentage: 100, rules: '[]', updated_by: actor, updated_at: now });
       }
-      this.history.record({ key: row.key, action: 'flag.create', actor, after: { kind: row.kind, description: row.description, tags: JSON.parse(row.tags), enabled: Boolean(input.enabled), value, offValue } }, now);
+      // History records what was stored: a protected environment never starts enabled, whatever was asked.
+      const enabledIn = input.enabled ? this.environments.filter((env) => !this.protectedEnvs.includes(env)) : [];
+      this.history.record({ key: row.key, action: 'flag.create', actor, after: { kind: row.kind, description: row.description, tags: JSON.parse(row.tags), enabled: enabledIn.length > 0, enabledIn, value, offValue } }, now);
       return row;
     });
     this.#changed('flag.create', input.key, null, actor);
     return created;
+  }
+
+  /**
+   * Run inside the caller's open transaction when there is one (a change approval wraps the decision
+   * and the applied state in one), else open our own.
+   * @template T @param {() => T} fn @returns {T}
+   */
+  #tx(fn) {
+    return this.db.inTransaction ? fn() : this.db.transaction(fn);
   }
 
   /** @param {string} key */
@@ -113,9 +124,12 @@ export class FlagService {
     if (patch.tags !== undefined) next.tags = FlagService.#tags(patch.tags);
     if (patch.archived !== undefined) next.archived = patch.archived ? 1 : 0;
     if (patch.reshuffle) next.rollout_salt = randomBytes(8).toString('hex');
-    this.db.transaction(() => {
+    this.#tx(() => {
       this.flags.updateFlag(next);
-      if (next.archived !== row.archived || patch.reshuffle) for (const env of this.environments) this.flags.touch(env);
+      if (next.archived !== row.archived || patch.reshuffle) {
+        for (const env of this.environments) this.flags.touch(env);
+        this.flags.bumpFlagEnvs(key, actor, now);
+      }
       this.history.record({ key, action: 'flag.update', actor, before: FlagService.#meta(row), after: FlagService.#meta(next) }, now);
     });
     this.#changed('flag.update', key, null, actor);
@@ -129,7 +143,7 @@ export class FlagService {
    */
   remove(key, actor, now = Date.now()) {
     const row = this.get(key);
-    this.db.transaction(() => {
+    this.#tx(() => {
       this.flags.deleteFlag(key);
       for (const env of this.environments) this.flags.touch(env);
       this.history.record({ key, action: 'flag.delete', actor, before: FlagService.#meta(row) }, now);
@@ -176,7 +190,7 @@ export class FlagService {
     if (patch.offValue !== undefined) next.off_value = JSON.stringify(this.check.value(flag.kind, patch.offValue, 'offValue'));
     if (patch.percentage !== undefined) next.percentage = patch.percentage;
     if (patch.rules !== undefined) next.rules = JSON.stringify(this.check.rules(flag.kind, patch.rules));
-    const saved = this.db.transaction(() => {
+    const saved = this.#tx(() => {
       const updated = this.flags.updateEnv(next);
       this.history.record({ key, env, action: 'env.update', actor, before: FlagService.state(row), after: FlagService.state(updated) }, now);
       return updated;
@@ -196,7 +210,7 @@ export class FlagService {
   copyEnv(key, from, to, actor, now = Date.now()) {
     const src = this.envState(key, from);
     const dst = this.envState(key, to);
-    const saved = this.db.transaction(() => {
+    const saved = this.#tx(() => {
       const copied = this.flags.updateEnv({ ...dst, enabled: src.enabled, value: src.value, off_value: src.off_value, percentage: src.percentage, rules: src.rules, updated_by: actor, updated_at: now });
       this.history.record({ key, env: to, action: 'env.copy', actor, before: FlagService.state(dst), after: { from, ...FlagService.state(copied) } }, now);
       return copied;
@@ -247,8 +261,12 @@ export class FlagService {
   flushEvaluations() {
     if (this.evaluations.size === 0) return;
     const pending = [...this.evaluations];
-    this.evaluations = new Map();
     this.db.transaction(() => { for (const [env, n] of pending) this.flags.addEvaluations(env, n); });
+    // Cleared only once the counts are on disk: a failed transaction keeps them for the next flush.
+    for (const [env, n] of pending) {
+      const left = (this.evaluations.get(env) ?? 0) - n;
+      if (left > 0) this.evaluations.set(env, left); else this.evaluations.delete(env);
+    }
   }
 
   /**

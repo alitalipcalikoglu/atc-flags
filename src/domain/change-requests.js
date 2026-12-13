@@ -41,6 +41,8 @@ export class ChangeRequests {
       get: db.prepare('SELECT * FROM changes WHERE id = ?'),
       decide: db.prepare('UPDATE changes SET status = ?, decided_by = ?, decided_at = ?, note = ? WHERE id = ? AND status = \'pending\''),
       pendingCount: db.prepare('SELECT COUNT(*) AS n FROM changes WHERE status = \'pending\''),
+      pendingFor: db.prepare('SELECT * FROM changes WHERE flag_key = ? AND status = \'pending\''),
+      purge: db.prepare('DELETE FROM changes WHERE status != \'pending\' AND decided_at < ?'),
     };
   }
 
@@ -94,19 +96,57 @@ export class ChangeRequests {
     if (ChangeRequests.samePerson(c.requested_by, actor)) throw new FlagError('SELF_APPROVAL', 'a change needs the approval of someone other than its requester');
     const current = this.service.envState(c.flag_key, c.env);
     const payload = JSON.parse(c.payload);
+    // The environment's per-flag version moves on every state change and on every flag-level change
+    // (archive, reshuffle); a request made against an older version is not what the approver sees.
     const sourceMoved = c.kind === 'copy' && Number(this.service.envState(c.flag_key, payload.from).version) !== payload.fromVersion;
     if (Number(current.version) !== c.base_updated || sourceMoved) {
-      this.stmt.decide.run('rejected', actor, now, 'stale: the environment changed after the request', id);
+      const note = `stale: the ${sourceMoved ? 'source ' : ''}environment changed after the request`;
+      this.db.transaction(() => {
+        this.stmt.decide.run('rejected', actor, now, note, id);
+        this.service.history.record({ key: c.flag_key, env: c.env, action: 'change.rejected', actor, before: null, after: { change: id, note } }, now);
+      });
       throw new FlagError('CHANGE_STALE', `the ${sourceMoved ? 'source ' : ''}environment changed after this request; it was closed, request the change again`);
     }
     const by = `${actor} (approved ${c.id} by ${c.requested_by})`;
-    /** @type {import('../types.js').EnvRow|null} */
-    let state;
-    if (c.kind === 'flag') {
-      if (payload.delete) { this.service.remove(c.flag_key, by, now); state = null; } else { this.service.update(c.flag_key, payload, by, now); state = this.service.envState(c.flag_key, c.env); }
-    } else state = this.service.updateEnv(c.flag_key, c.env, c.kind === 'update' ? payload : payload.state, by, now);
-    this.stmt.decide.run('approved', actor, now, null, id);
-    return { change: this.get(id), state };
+    // Decision and applied state commit together: an approval is never recorded without its effect, nor the reverse.
+    return this.db.transaction(() => {
+      /** @type {import('../types.js').EnvRow|null} */
+      let state;
+      if (c.kind === 'flag') {
+        if (payload.delete) {
+          this.closeForFlag(c.flag_key, actor, 'flag deleted', now, id);
+          this.service.remove(c.flag_key, by, now);
+          state = null;
+        } else {
+          this.service.update(c.flag_key, payload, by, now);
+          state = this.service.envState(c.flag_key, c.env);
+        }
+      } else state = this.service.updateEnv(c.flag_key, c.env, c.kind === 'update' ? payload : payload.state, by, now);
+      this.stmt.decide.run('approved', actor, now, null, id);
+      return { change: this.get(id), state };
+    });
+  }
+
+  /**
+   * Reject every other pending change of a flag that is being deleted, so none waits forever for a
+   * flag that no longer exists. Inside the caller's transaction when there is one.
+   * @param {string} key @param {string} actor @param {string} note @param {number} now @param {string} [except] The change being approved.
+   */
+  closeForFlag(key, actor, note, now, except) {
+    const rows = /** @type {ChangeRow[]} */ (this.stmt.pendingFor.all(key)).filter((c) => c.id !== except);
+    const run = () => {
+      for (const c of rows) {
+        this.stmt.decide.run('rejected', actor, now, note, c.id);
+        this.service.history.record({ key: c.flag_key, env: c.env, action: 'change.rejected', actor, before: null, after: { change: c.id, note } }, now);
+      }
+      return rows.length;
+    };
+    return this.db.inTransaction ? run() : this.db.transaction(run);
+  }
+
+  /** Drop decided changes older than `before` (pending ones stay). @param {number} before */
+  purge(before) {
+    return Number(this.stmt.purge.run(before).changes);
   }
 
   /**

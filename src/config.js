@@ -30,6 +30,7 @@ export class Config {
     this.maxValueBytes = v.maxValueBytes;
     this.protectedEnvs = v.protectedEnvs;
     this.actorKeys = v.actorKeys;
+    this.actorSigningKey = v.actorSigningKey;
     Object.freeze(this);
   }
 
@@ -45,6 +46,10 @@ export class Config {
     if (Boolean(certPath) !== Boolean(keyPath)) throw new ConfigError('TLS_CERT_PATH and TLS_KEY_PATH must be set together');
 
     const environments = Config.#parseEnvironments(r.optional('FLAGS_ENVIRONMENTS') || 'dev,staging,prod');
+    const actorKeys = r.list('ACTOR_KEYS');
+    const actorSigningKey = r.optional('ACTOR_SIGNING_KEY');
+    if (Boolean(actorKeys.length) !== Boolean(actorSigningKey)) throw new ConfigError('ACTOR_KEYS and ACTOR_SIGNING_KEY must be set together: a named actor is only trusted when its signature verifies');
+    if (actorSigningKey && actorSigningKey.length < Config.MIN_SECRET_LENGTH) throw new ConfigError(`ACTOR_SIGNING_KEY must be at least ${Config.MIN_SECRET_LENGTH} characters`);
 
     return new Config({
       port: r.integer('PORT', 3007, { min: 0, max: 65535 }),
@@ -63,7 +68,8 @@ export class Config {
       historyRetentionDays: r.integer('HISTORY_RETENTION_DAYS', 365, { min: 1 }),
       maxValueBytes: r.integer('MAX_VALUE_BYTES', 16_384, { min: 64 }),
       protectedEnvs: Config.#subset(r.list('PROTECTED_ENVS'), environments, 'PROTECTED_ENVS'),
-      actorKeys: r.list('ACTOR_KEYS'),
+      actorKeys,
+      actorSigningKey: actorSigningKey || null,
     });
   }
 

@@ -28,3 +28,12 @@ test('Config: WEBHOOK_OUT_URL and WEBHOOK_OUT_API_KEY come together', () => {
   assert.equal(Config.fromEnv(testEnv({ WEBHOOK_OUT_URL: 'http://h:3009/', WEBHOOK_OUT_API_KEY: 'k' })).webhookOut?.url, 'http://h:3009');
   assert.throws(() => Config.fromEnv(testEnv({ WEBHOOK_OUT_URL: 'http://h' })), ConfigError);
 });
+
+test('Config: ACTOR_KEYS and ACTOR_SIGNING_KEY come together, and the signing key has a minimum length', () => {
+  assert.throws(() => Config.fromEnv(testEnv({ ACTOR_KEYS: 'console' })), ConfigError);
+  assert.throws(() => Config.fromEnv(testEnv({ ACTOR_SIGNING_KEY: 's'.repeat(64) })), ConfigError);
+  assert.throws(() => Config.fromEnv(testEnv({ ACTOR_KEYS: 'console', ACTOR_SIGNING_KEY: 'short' })), ConfigError);
+  const c = Config.fromEnv(testEnv({ ACTOR_KEYS: 'console', ACTOR_SIGNING_KEY: 's'.repeat(64) }));
+  assert.deepEqual([c.actorKeys, c.actorSigningKey], [['console'], 's'.repeat(64)]);
+  assert.equal(Config.fromEnv(testEnv()).actorSigningKey, null);
+});

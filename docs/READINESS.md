@@ -190,7 +190,14 @@ regardless of which or whether a key matched. Roles: `read`, `write`, `readwrite
 enforced per-route (`ApiKeyAuth.require`). Environment scoping: a key's `envs` list (or `null` for
 all) is enforced on every route that names an environment, including what a flag's environment
 list reveals in list/get responses (`#visibleEnvs`); a scoped key additionally cannot `DELETE` a
-flag at all (checked explicitly in the delete handler). No secret rotation support: rotating a key
+flag at all (checked explicitly in the delete handler, and again when approving a `delete` change).
+Actor identity: a key in `ACTOR_KEYS` (the console) names the person in `X-Actor`, and that name is
+accepted only with `X-Actor-Signature` — HMAC-SHA256 of `actor\nkeyId\ntimestamp` under the shared
+`ACTOR_SIGNING_KEY` (both-or-neither with `ACTOR_KEYS`), valid five minutes either way, compared in
+constant time (`ActorToken.verify`); a leaked console key alone therefore cannot act as anyone, let
+alone as two people. Change approvals apply the change and record the decision in one transaction;
+stale requests are closed with a history row; deleting a flag closes its pending requests; decided
+requests are purged with the history after `HISTORY_RETENTION_DAYS`. No secret rotation support: rotating a key
 means editing `FLAGS_API_KEYS` and restarting the process — there is no live key add/remove, no
 expiry, no multiple-active-secrets-per-id overlap window. At the boundary: request bodies are
 schema-validated (Fastify + ajv, `removeAdditional: false` so unknown fields are rejected rather
