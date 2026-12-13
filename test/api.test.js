@@ -19,7 +19,7 @@ test('API: probes, auth, roles and environment scoping', async (t) => {
   assert.equal(info.service, 'atc-flags');
   assert.equal(info.version, PACKAGE_VERSION);
   assert.equal(info.apiVersion, 'v1');
-  assert.deepEqual(info.capabilities, ['percentage-rollout', 'targeting-rules', 'snapshot-etag']);
+  assert.deepEqual(info.capabilities, ['percentage-rollout', 'targeting-rules', 'snapshot-etag', 'prerequisites', 'segments', 'multivariate', 'approval-expiry', 'stale-flags']);
   assert.equal(typeof info.schemaVersion, 'number');
   assert.equal(typeof info.serviceCore, 'string');
   assert.equal((await app.inject({ url: '/v1/flags' })).statusCode, 401);
@@ -46,7 +46,7 @@ test('API: flag lifecycle, environment state, copy, history', async (t) => {
   let { flag } = json(res);
   assert.equal(flag.createdBy, 'deployer');
   assert.deepEqual(Object.keys(flag.environments), ['dev', 'prod', 'staging']);
-  assert.deepEqual(flag.environments.prod, { enabled: false, value: true, offValue: false, percentage: 100, rules: [], version: 1, updatedBy: 'deployer', updatedAt: flag.environments.prod.updatedAt });
+  assert.deepEqual(flag.environments.prod, { enabled: false, value: true, offValue: false, percentage: 100, rules: [], variations: [], version: 1, updatedBy: 'deployer', updatedAt: flag.environments.prod.updatedAt });
   assert.equal((await app.inject({ method: 'POST', url: '/v1/flags', headers: bearer(WRITE_KEY), payload: { key: 'checkout.new', kind: 'boolean' } })).statusCode, 409);
   assert.equal((await app.inject({ method: 'POST', url: '/v1/flags', headers: bearer(WRITE_KEY), payload: { key: 'Checkout', kind: 'boolean' } })).statusCode, 400);
   res = await app.inject({ method: 'POST', url: '/v1/flags', headers: bearer(WRITE_KEY), payload: { key: 'limit', kind: 'number', value: 'ten' } });
@@ -120,7 +120,7 @@ test('API: evaluate (GET and POST), details, snapshot with ETag, stats, metrics'
   assert.equal((await app.inject({ url: '/v1/snapshot/staging', headers: bearer(PROD_KEY) })).statusCode, 403);
 
   res = await app.inject({ url: '/v1/stats', headers: bearer(READ_KEY) });
-  assert.deepEqual(json(res).flags, { total: 4, archived: 0 });
+  assert.deepEqual(json(res).flags, { total: 4, archived: 0, stale: 0 });
   const prod = json(res).environments.find((/** @type {any} */ e) => e.env === 'prod');
   assert.equal(prod.enabled, 4);
   assert.equal(prod.evaluations, 2, 'the rejected request is not an evaluation');

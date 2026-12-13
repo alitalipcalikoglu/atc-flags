@@ -6,7 +6,7 @@ import { testEnv } from './helpers.js';
 test('Config: defaults, environments, key roles and scopes', () => {
   const c = Config.fromEnv(testEnv());
   assert.deepEqual(c.environments, ['dev', 'staging', 'prod']);
-  assert.deepEqual(c.apiKeys.map((k) => [k.id, k.role, k.envs]), [['console', 'readwrite', null], ['dashboard', 'read', null], ['deployer', 'write', null], ['mobile', 'read', ['prod']]]);
+  assert.deepEqual(c.apiKeys.map((k) => [k.id, k.role, k.envs]), [['console', 'admin', null], ['dashboard', 'read', null], ['deployer', 'write', null], ['mobile', 'read', ['prod']], ['ops', 'readwrite', null]]);
   assert.equal(c.historyRetentionDays, 365);
   assert.deepEqual(Config.fromEnv(testEnv({ FLAGS_ENVIRONMENTS: 'live, test', FLAGS_API_KEYS: `a:${'a'.repeat(40)}:read:live+test` })).apiKeys[0].envs, ['live', 'test']);
   assert.ok(Object.isFrozen(c));

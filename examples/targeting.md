@@ -1,6 +1,6 @@
 # Targeting rules
 
-A rule is `{ id, name?, match, value }`. Rules are tried in order; the first whose `match` fits the context wins and its `value` is served (only while the flag is enabled).
+A rule is `{ id, name?, match?, segment?, value }`. Rules are tried in order; the first that fits the context wins and its `value` is served (only while the flag is enabled). A rule fits when its `match` fits and, when it names a `segment`, the context is in that segment ([segments.md](segments.md)); at least one of the two is required.
 
 ```bash
 fcurl -X PATCH $FLAGS/v1/flags/checkout.new/envs/prod -d '{

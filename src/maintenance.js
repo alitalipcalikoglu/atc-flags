@@ -1,9 +1,11 @@
 /**
- * Periodic retention job: drops change-history rows older than the retention window. Flags and
- * their states are kept. Runs once at start and then hourly.
+ * Periodic jobs: the retention purge (change-history rows older than the window; decided change
+ * requests) runs once at start and then hourly; the approval sweep (pending change requests past
+ * `APPROVAL_TTL_HOURS` become `expired`) runs every minute. Flags and their states are kept.
  */
 export class Maintenance {
   static INTERVAL_MS = 3_600_000;
+  static SWEEP_MS = 60_000;
 
   /**
    * @param {object} deps
@@ -19,6 +21,8 @@ export class Maintenance {
     this.options = options;
     /** @type {NodeJS.Timeout|null} */
     this.timer = null;
+    /** @type {NodeJS.Timeout|null} */
+    this.sweeper = null;
   }
 
   start() {
@@ -26,15 +30,32 @@ export class Maintenance {
     this.run();
     this.timer = setInterval(() => this.run(), Maintenance.INTERVAL_MS);
     this.timer.unref();
+    this.sweeper = setInterval(() => this.sweep(), Maintenance.SWEEP_MS);
+    this.sweeper.unref();
   }
 
   stop() {
     if (this.timer) clearInterval(this.timer);
+    if (this.sweeper) clearInterval(this.sweeper);
     this.timer = null;
+    this.sweeper = null;
+  }
+
+  /** Expire lapsed change requests. @param {number} [now] @returns {number|null} How many, or null when it failed. */
+  sweep(now = Date.now()) {
+    try {
+      const expired = this.changes?.expire(now) ?? 0;
+      if (expired) this.log.info({ expired }, 'approval sweep expired pending change requests');
+      return expired;
+    } catch (err) {
+      this.log.error({ err }, 'approval sweep failed');
+      return null;
+    }
   }
 
   /** @param {number} [now] */
   run(now = Date.now()) {
+    this.sweep(now);
     try {
       const before = now - this.options.historyRetentionDays * 86_400_000;
       const deleted = this.history.purge(before);

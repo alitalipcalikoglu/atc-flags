@@ -29,19 +29,24 @@ Engine: SQLite via `node:sqlite`'s `DatabaseSync` (`src/db.js`), WAL journal mod
 NORMAL`, `busy_timeout = 5000`, foreign keys on. File location: `DB_PATH`, default
 `./data/flags.db` (Docker image sets `/data/flags.db` with `/data` as a declared volume).
 
-Schema (3 migrations in `Database.MIGRATIONS`: v1 the base tables below, v2 the `changes` table of the two-person rule, v3 its rebuild as `changes_v2` so flag-level actions go through approval too):
-- `atc-flags` — one row per flag key: `key` (PK), `kind`, `description`, `tags` (JSON array), `archived`,
-  `rollout_salt`, `created_by`, `created_at`, `updated_at`.
+Schema (4 migrations in `Database.MIGRATIONS`: v1 the base tables below, v2 the `changes` table of the two-person rule, v3 its rebuild as `changes_v2` so flag-level actions go through approval too, v4 prerequisites, variations, `segments`, `flag_evals` and the `changes` rebuild with `expires_at` and the `expired` status):
+- `flags` — one row per flag key: `key` (PK), `kind`, `description`, `tags` (JSON array), `archived`,
+  `rollout_salt`, `prerequisites` (JSON array), `created_by`, `created_at`, `updated_at`.
 - `flag_envs` — one row per (flag, environment): `key`, `env`, `enabled`, `value`, `off_value`,
-  `percentage`, `rules` (JSON), `version`, `updated_by`, `updated_at`; PK `(key, env)`; index
+  `percentage`, `rules` (JSON), `variations` (JSON), `version`, `updated_by`, `updated_at`; PK `(key, env)`; index
   `flag_envs_env(env)`.
+- `segments` — one row per segment: `key` (PK), `description`, `rules` (JSON, match-only), `version`,
+  `created_by`, `created_at`, `updated_by`, `updated_at`.
+- `flag_evals` — latest evaluation time per flag (`key` PK referencing `flags`, `last_at`), flushed with the
+  evaluation counts; the stale-flag signal.
 - `env_versions` — one row per environment: `env` (PK), `version`, bumped on every write to that
   environment (the snapshot `ETag` / `X-Flags-Version` source).
 - `eval_counts` — lifetime evaluation counts per environment, flushed from memory every few seconds.
 - `history` — append-only change log: `id` (autoincrement PK), `key`, `env`, `action`, `actor`,
   `before`, `after` (JSON), `at`; indexes `history_key(key, id DESC)` and `history_at(at)`.
-- `changes` (v3 shape) — pending, approved and rejected changes of the two-person rule: the proposed
-  action and payload, requester, approver, state, timestamps and the expected version.
+- `changes` (v4 shape) — pending, approved, rejected and expired changes of the two-person rule: the proposed
+  action and payload, requester, approver, state, timestamps, `expires_at` and the expected version;
+  indexes `changes_status`, `changes_flag`, `changes_expiry`.
 
 Migration mechanism: `Database.MIGRATIONS` is an ordered array of SQL blocks; on open, `#migrate()`
 reads `PRAGMA user_version`, and runs every migration from that point forward, each inside its own

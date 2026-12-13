@@ -4,8 +4,16 @@
 
 /** Persistence for flags, their per-environment states and environment versions. */
 export class FlagStore {
-  static FLAG_COLUMNS = 'key, kind, description, tags, archived, rollout_salt, created_by, created_at, updated_at';
-  static ENV_COLUMNS = 'key, env, enabled, value, off_value, percentage, rules, version, updated_by, updated_at';
+  static FLAG_COLUMNS = 'key, kind, description, tags, archived, rollout_salt, prerequisites, created_by, created_at, updated_at';
+  static ENV_COLUMNS = 'key, env, enabled, value, off_value, percentage, rules, variations, version, updated_by, updated_at';
+  /**
+   * A flag is stale when it is active, older than the cutoff, and either nobody evaluated it since
+   * the cutoff or it has been fully on (enabled, 100 %) in every environment since before the cutoff.
+   * Three `?` placeholders, all the cutoff timestamp.
+   */
+  static STALE_WHERE = `archived = 0 AND created_at < ? AND (
+      COALESCE((SELECT last_at FROM flag_evals e WHERE e.key = flags.key), 0) < ?
+      OR NOT EXISTS (SELECT 1 FROM flag_envs fe WHERE fe.key = flags.key AND NOT (fe.enabled = 1 AND fe.percentage = 100 AND fe.updated_at < ?)))`;
 
   /** @param {Database} db */
   constructor(db) {
@@ -13,21 +21,25 @@ export class FlagStore {
     const F = FlagStore.FLAG_COLUMNS;
     const E = FlagStore.ENV_COLUMNS;
     this.stmt = {
-      insertFlag: db.prepare(`INSERT INTO flags (${F}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+      insertFlag: db.prepare(`INSERT INTO flags (${F}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
       flag: db.prepare(`SELECT ${F} FROM flags WHERE key = ?`),
-      updateFlag: db.prepare(`UPDATE flags SET description = ?, tags = ?, archived = ?, rollout_salt = ?, updated_at = ? WHERE key = ?`),
+      updateFlag: db.prepare(`UPDATE flags SET description = ?, tags = ?, archived = ?, rollout_salt = ?, prerequisites = ?, updated_at = ? WHERE key = ?`),
       deleteFlag: db.prepare(`DELETE FROM flags WHERE key = ?`),
-      insertEnv: db.prepare(`INSERT INTO flag_envs (${E}) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`),
+      insertEnv: db.prepare(`INSERT INTO flag_envs (${E}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`),
       env: db.prepare(`SELECT ${E} FROM flag_envs WHERE key = ? AND env = ?`),
       envsOf: db.prepare(`SELECT ${E} FROM flag_envs WHERE key = ? ORDER BY env`),
       envsIn: db.prepare(`SELECT ${E} FROM flag_envs WHERE env = ?`),
-      updateEnv: db.prepare(`UPDATE flag_envs SET enabled = ?, value = ?, off_value = ?, percentage = ?, rules = ?, version = version + 1, updated_by = ?, updated_at = ? WHERE key = ? AND env = ?`),
+      updateEnv: db.prepare(`UPDATE flag_envs SET enabled = ?, value = ?, off_value = ?, percentage = ?, rules = ?, variations = ?, version = version + 1, updated_by = ?, updated_at = ? WHERE key = ? AND env = ?`),
       bumpVersion: db.prepare(`INSERT INTO env_versions (env, version) VALUES (?, 1) ON CONFLICT(env) DO UPDATE SET version = version + 1`),
       version: db.prepare(`SELECT version FROM env_versions WHERE env = ?`),
       bumpFlagEnvs: db.prepare(`UPDATE flag_envs SET version = version + 1, updated_by = ?, updated_at = ? WHERE key = ?`),
       counts: db.prepare(`SELECT COUNT(*) AS total, SUM(archived) AS archived FROM flags`),
       countsByEnv: db.prepare(`SELECT env, SUM(enabled) AS enabled, COUNT(*) AS total FROM flag_envs GROUP BY env`),
-      salts: db.prepare(`SELECT key, kind, rollout_salt, archived FROM flags`),
+      salts: db.prepare(`SELECT key, kind, rollout_salt, archived, prerequisites FROM flags`),
+      dependents: db.prepare(`SELECT key FROM flags WHERE prerequisites LIKE ? ESCAPE '\\' ORDER BY key`),
+      referencing: db.prepare(`SELECT DISTINCT key FROM flag_envs WHERE rules LIKE ? ESCAPE '\\' ORDER BY key`),
+      markEvaluated: db.prepare(`INSERT INTO flag_evals (key, last_at) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET last_at = MAX(last_at, excluded.last_at)`),
+      staleKeys: db.prepare(`SELECT key FROM flags WHERE ${FlagStore.STALE_WHERE} ORDER BY key`),
     };
     /** @type {Map<string, import('node:sqlite').StatementSync>} */
     this.cache = new Map();
@@ -35,7 +47,7 @@ export class FlagStore {
 
   /** @param {FlagRow} row */
   insertFlag(row) {
-    this.stmt.insertFlag.run(row.key, row.kind, row.description, row.tags, row.archived, row.rollout_salt, row.created_by, row.created_at, row.updated_at);
+    this.stmt.insertFlag.run(row.key, row.kind, row.description, row.tags, row.archived, row.rollout_salt, row.prerequisites, row.created_by, row.created_at, row.updated_at);
     return row;
   }
 
@@ -46,7 +58,7 @@ export class FlagStore {
 
   /** @param {FlagRow} row */
   updateFlag(row) {
-    this.stmt.updateFlag.run(row.description, row.tags, row.archived, row.rollout_salt, row.updated_at, row.key);
+    this.stmt.updateFlag.run(row.description, row.tags, row.archived, row.rollout_salt, row.prerequisites, row.updated_at, row.key);
     return row;
   }
 
@@ -57,7 +69,7 @@ export class FlagStore {
 
   /** @param {Omit<EnvRow, 'version'>} row */
   insertEnv(row) {
-    this.stmt.insertEnv.run(row.key, row.env, row.enabled, row.value, row.off_value, row.percentage, row.rules, row.updated_by, row.updated_at);
+    this.stmt.insertEnv.run(row.key, row.env, row.enabled, row.value, row.off_value, row.percentage, row.rules, row.variations, row.updated_by, row.updated_at);
     this.stmt.bumpVersion.run(row.env);
     return { ...row, version: 1 };
   }
@@ -79,7 +91,7 @@ export class FlagStore {
 
   /** @param {EnvRow} row Fields to store; `version` is incremented by the store. */
   updateEnv(row) {
-    this.stmt.updateEnv.run(row.enabled, row.value, row.off_value, row.percentage, row.rules, row.updated_by, row.updated_at, row.key, row.env);
+    this.stmt.updateEnv.run(row.enabled, row.value, row.off_value, row.percentage, row.rules, row.variations, row.updated_by, row.updated_at, row.key, row.env);
     this.stmt.bumpVersion.run(row.env);
     return /** @type {EnvRow} */ (this.env(row.key, row.env));
   }
@@ -114,15 +126,41 @@ export class FlagStore {
     return r ? Number(r.version) : 0;
   }
 
+  /** `"field":"value"` as it appears inside a stored JSON column, escaped for LIKE. @param {string} field @param {string} value */
+  static #likeJson(field, value) {
+    return `%${JSON.stringify(field)}:${JSON.stringify(value)}%`.replace(/[\\_]/g, (m) => `\\${m}`);
+  }
+
+  /** Flags that list `key` as a prerequisite. @param {string} key @returns {string[]} */
+  dependents(key) {
+    return /** @type {{ key: string }[]} */ (this.stmt.dependents.all(FlagStore.#likeJson('flagKey', key))).map((r) => r.key);
+  }
+
+  /** Flags whose rules (in any environment) reference the segment. @param {string} segment @returns {string[]} */
+  referencing(segment) {
+    return /** @type {{ key: string }[]} */ (this.stmt.referencing.all(FlagStore.#likeJson('segment', segment))).map((r) => r.key);
+  }
+
+  /** Record that a flag was evaluated at `at` (kept as the latest time seen). @param {string} key @param {number} at */
+  markEvaluated(key, at) {
+    this.stmt.markEvaluated.run(key, at);
+  }
+
+  /** Keys of the stale flags (see {@link FlagStore.STALE_WHERE}). @param {number} cutoff @returns {string[]} */
+  staleKeys(cutoff) {
+    return /** @type {{ key: string }[]} */ (this.stmt.staleKeys.all(cutoff, cutoff, cutoff)).map((r) => r.key);
+  }
+
   /**
    * Newest first by key order (keys are stable, so pagination is by key).
-   * @param {{ q?: string, tag?: string, archived?: boolean, kind?: string }} f
+   * @param {{ q?: string, tag?: string, archived?: boolean, kind?: string, stale?: { cutoff: number } }} f
    * @param {{ limit: number, after?: string }} page
    * @returns {FlagRow[]}
    */
   list(f, { limit, after }) {
     /** @type {string[]} */ const where = [];
     /** @type {(string|number)[]} */ const params = [];
+    if (f.stale !== undefined) { where.push(`key IN (SELECT key FROM flags WHERE ${FlagStore.STALE_WHERE})`); params.push(f.stale.cutoff, f.stale.cutoff, f.stale.cutoff); }
     if (f.q !== undefined) { where.push("(key LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\')"); const like = `%${f.q.replace(/[\\%_]/g, (m) => `\\${m}`)}%`; params.push(like, like); }
     if (f.tag !== undefined) { where.push('tags LIKE ?'); params.push(`%${JSON.stringify(f.tag)}%`); }
     if (f.kind !== undefined) { where.push('kind = ?'); params.push(f.kind); }
@@ -140,8 +178,8 @@ export class FlagStore {
     return { total: Number(r.total), archived: Number(r.archived ?? 0), byEnv };
   }
 
-  /** Kind, rollout salt and archive state of every flag, for evaluation. */
+  /** Kind, rollout salt, archive state and prerequisites of every flag, for evaluation. */
   salts() {
-    return /** @type {{ key: string, kind: import('../types.js').FlagKind, rollout_salt: string, archived: number }[]} */ (this.stmt.salts.all());
+    return /** @type {{ key: string, kind: import('../types.js').FlagKind, rollout_salt: string, archived: number, prerequisites: string }[]} */ (this.stmt.salts.all());
   }
 }

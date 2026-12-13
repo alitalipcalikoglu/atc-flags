@@ -21,12 +21,19 @@ export class Schemas {
     return { type: 'object', additionalProperties: false, required, properties };
   }
 
-  static create = Schemas.body(['key', 'kind'], { key: Schemas.key, kind: Schemas.kind, description: Schemas.description, tags: Schemas.tags, value: Schemas.any, offValue: Schemas.any, enabled: { type: 'boolean' } });
-  static patchFlag = { type: 'object', additionalProperties: false, minProperties: 1, properties: { description: Schemas.description, tags: Schemas.tags, archived: { type: 'boolean' }, reshuffle: { type: 'boolean' } } };
+  /** Shapes are checked in depth by the domain layer (ValueCheck); the wire schema bounds sizes only. */
+  static prerequisites = { type: 'array', maxItems: 10, items: { type: 'object' } };
+  static variations = { type: 'array', maxItems: 10, items: { type: 'object' } };
+
+  static create = Schemas.body(['key', 'kind'], { key: Schemas.key, kind: Schemas.kind, description: Schemas.description, tags: Schemas.tags, value: Schemas.any, offValue: Schemas.any, enabled: { type: 'boolean' }, prerequisites: Schemas.prerequisites });
+  static patchFlag = { type: 'object', additionalProperties: false, minProperties: 1, properties: { description: Schemas.description, tags: Schemas.tags, archived: { type: 'boolean' }, reshuffle: { type: 'boolean' }, prerequisites: Schemas.prerequisites } };
   static patchEnv = {
     type: 'object', additionalProperties: false, minProperties: 1,
-    properties: { enabled: { type: 'boolean' }, value: Schemas.any, offValue: Schemas.any, percentage: { type: 'integer', minimum: 0, maximum: 100 }, rules: { type: 'array', maxItems: 100 } },
+    properties: { enabled: { type: 'boolean' }, value: Schemas.any, offValue: Schemas.any, percentage: { type: 'integer', minimum: 0, maximum: 100 }, rules: { type: 'array', maxItems: 100 }, variations: Schemas.variations },
   };
+  static createSegment = Schemas.body(['key'], { key: Schemas.key, description: Schemas.description, rules: { type: 'array', maxItems: 100 } });
+  static patchSegment = { type: 'object', additionalProperties: false, minProperties: 1, properties: { description: Schemas.description, rules: { type: 'array', maxItems: 100 } } };
+  static segmentsQuery = { type: 'object', additionalProperties: false, properties: { q: { type: 'string', minLength: 1, maxLength: 120 }, limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$' }, cursor: Schemas.key } };
   static copyEnv = Schemas.body(['to'], { to: Schemas.env });
 
   static keyParams = { type: 'object', properties: { key: Schemas.key }, required: ['key'] };
@@ -37,13 +44,13 @@ export class Schemas {
     type: 'object', additionalProperties: false,
     properties: {
       q: { type: 'string', minLength: 1, maxLength: 120 }, tag: { type: 'string', minLength: 1, maxLength: 40 }, kind: Schemas.kind,
-      archived: { type: 'string', enum: ['true', 'false'] },
+      archived: { type: 'string', enum: ['true', 'false'] }, stale: { type: 'string', enum: ['true'] },
       limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$' }, cursor: Schemas.key,
     },
   };
 
   static changeParams = { type: 'object', properties: { id: { type: 'string', pattern: Ids.pattern('chg') } }, required: ['id'] };
-  static changesQuery = { type: 'object', additionalProperties: false, properties: { status: { type: 'string', enum: ['pending', 'approved', 'rejected'] }, key: Schemas.key, limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: { type: 'string', pattern: Ids.pattern('chg') } } };
+  static changesQuery = { type: 'object', additionalProperties: false, properties: { status: { type: 'string', enum: ['pending', 'approved', 'rejected', 'expired'] }, key: Schemas.key, limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: { type: 'string', pattern: Ids.pattern('chg') } } };
   static rejectChange = { type: ['object', 'null'], additionalProperties: false, properties: { note: { type: 'string', maxLength: 500 } } };
   static historyQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: { type: 'string', pattern: '^[0-9]{1,15}$' } } };
 

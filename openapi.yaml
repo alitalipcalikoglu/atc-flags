@@ -1,11 +1,13 @@
 openapi: 3.1.0
 info:
   title: atc-flags
-  version: "1.1.0"
+  version: "1.2.0"
   description: >
     Feature flags and typed settings per environment: on/off state, percentage rollouts with
-    stable per-user buckets, targeting rules on users/emails/attributes, change history, and
-    cached ETag snapshots for client-side evaluation.
+    stable per-user buckets, multivariate variations split by weight, targeting rules on
+    users/emails/attributes and on shared segments, prerequisites between flags, change history,
+    reviewed changes with an approval expiry, stale-flag detection, and cached ETag snapshots for
+    client-side evaluation.
 
 
     Auth: every `/v1/*` and `/metrics` route requires `Authorization: Bearer <api-key>`
@@ -26,6 +28,7 @@ security:
 tags:
   - name: environments
   - name: flags
+  - name: segments
   - name: history
   - name: changes
   - name: evaluate
@@ -223,6 +226,10 @@ paths:
         - name: archived
           in: query
           schema: { type: string, enum: ["true", "false"] }
+        - name: stale
+          in: query
+          schema: { type: string, enum: ["true"] }
+          description: Only stale flags (see `Flag.stale`). Omit for every flag; `false` is not a filter.
         - name: limit
           in: query
           schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$" }
@@ -273,10 +280,13 @@ paths:
       operationId: atc-flags.flags.patch
       summary: Patch flag metadata
       description: >
-        Updates description/tags/archived/reshuffle only — environment state is changed through
+        Updates description/tags/archived/reshuffle/prerequisites only — environment state is changed through
         `PATCH /v1/flags/{key}/envs/{env}`. `reshuffle: true` generates a new rollout salt (every
-        percentage-rollout bucket reshuffles) and, like `archived` changing, bumps every
-        environment's version counter. Requires a `write`-capable key.
+        percentage-rollout bucket reshuffles) and, like `archived` or `prerequisites` changing, bumps every
+        environment's version counter. `prerequisites` replaces the list: every named flag must exist and
+        following prerequisites from it must never lead back to this flag (`400 PREREQUISITE_CYCLE`, the
+        path in `details.path`). Archiving a flag that other flags list as a prerequisite is refused
+        (`409 FLAG_IN_USE`, `details.dependents`). Requires a `write`-capable key.
       tags: [flags]
       x-stack-visibility: authenticated
       requestBody:
@@ -295,14 +305,15 @@ paths:
                 properties:
                   flag: { $ref: "#/components/schemas/Flag" }
         "202":
-          description: With `PROTECTED_ENVS`, `archived` and `reshuffle` touch every environment and so wait for another person like a change to the first protected environment; nothing changed yet. `description` and `tags` alone still apply at once.
+          description: With `PROTECTED_ENVS`, `archived`, `reshuffle` and `prerequisites` touch every environment and so wait for another person like a change to the first protected environment; nothing changed yet. `description` and `tags` alone still apply at once.
           content:
             application/json:
               schema: { type: object, required: [change], properties: { change: { $ref: "#/components/schemas/Change" } } }
-        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "400": { $ref: "#/components/responses/ValidationOrInvalidValue" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/FlagNotFound" }
+        "409": { $ref: "#/components/responses/FlagInUse" }
         "429": { $ref: "#/components/responses/RateLimited" }
     delete:
       operationId: atc-flags.flags.delete
@@ -312,7 +323,7 @@ paths:
         key gets `403 FORBIDDEN` unconditionally, even if it has `write` access and the key's
         scope would otherwise cover every configured environment — the check is on `envs === null`,
         not on scope coverage. This is in addition to, and checked before, the normal `write`-role
-        requirement.
+        requirement. A flag other flags list as a prerequisite cannot be deleted (`409 FLAG_IN_USE`).
       tags: [flags]
       x-stack-visibility: authenticated
       responses:
@@ -333,6 +344,108 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorEnvelope" }
         "404": { $ref: "#/components/responses/FlagNotFound" }
+        "409": { $ref: "#/components/responses/FlagInUse" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/segments:
+    post:
+      operationId: atc-flags.segments.create
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      summary: Create a segment
+      description: >
+        A segment is a named audience defined once by match-only rules (the same `userIds`/`emails`/`attrs`
+        grammar as flag rules, without values); a context is in the segment when any rule fits it. Flag
+        rules reference it with `segment: <key>`. Segments apply to every environment, so a write needs an
+        unscoped `write`-capable key (`403 FORBIDDEN` for an environment-scoped key) and is not reviewed
+        under `PROTECTED_ENVS`; every environment's version counter is bumped.
+      tags: [segments]
+      x-stack-visibility: authenticated
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateSegmentBody" }
+      responses:
+        "201":
+          description: Segment created.
+          headers:
+            location: { schema: { type: string }, description: "`/v1/segments/{key}`" }
+          content:
+            application/json:
+              schema: { type: object, required: [segment], properties: { segment: { $ref: "#/components/schemas/Segment" } } }
+        "400": { $ref: "#/components/responses/ValidationOrInvalidValue" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { description: "`SEGMENT_EXISTS`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    get:
+      operationId: atc-flags.segments.list
+      summary: List segments
+      description: Key order, cursor-paginated. Each segment carries `usedBy`, the flags whose rules reference it in any environment.
+      tags: [segments]
+      x-stack-visibility: authenticated
+      parameters:
+        - { name: q, in: query, schema: { type: string, minLength: 1, maxLength: 120 }, description: "Substring filter on key/description." }
+        - { name: limit, in: query, schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$" }, description: "Default 50, max 200." }
+        - { name: cursor, in: query, schema: { $ref: "#/components/schemas/FlagKey" } }
+      responses:
+        "200":
+          description: Page of segments.
+          content:
+            application/json:
+              schema: { type: object, required: [items, nextCursor], properties: { items: { type: array, items: { $ref: "#/components/schemas/Segment" } }, nextCursor: { type: [string, "null"] } } }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/segments/{key}:
+    parameters:
+      - $ref: "#/components/parameters/KeyParam"
+    get:
+      operationId: atc-flags.segments.get
+      summary: Get a segment
+      tags: [segments]
+      x-stack-visibility: authenticated
+      responses:
+        "200": { description: "The segment with `usedBy`.", content: { application/json: { schema: { type: object, required: [segment], properties: { segment: { $ref: "#/components/schemas/Segment" } } } } } }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/SegmentNotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    patch:
+      operationId: atc-flags.segments.patch
+      summary: Patch a segment
+      description: Replaces `rules` and/or `description`. A rule change bumps every environment's version counter, so evaluation and snapshots pick it up at once. Unscoped `write`-capable key.
+      tags: [segments]
+      x-stack-visibility: authenticated
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PatchSegmentBody" }
+      responses:
+        "200": { description: "Updated segment.", content: { application/json: { schema: { type: object, required: [segment], properties: { segment: { $ref: "#/components/schemas/Segment" } } } } } }
+        "400": { $ref: "#/components/responses/ValidationOrInvalidValue" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/SegmentNotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    delete:
+      operationId: atc-flags.segments.delete
+      summary: Delete a segment
+      description: Refused while any flag rule references it (`409 SEGMENT_IN_USE`, the flags in `details.flags`). Unscoped `write`-capable key.
+      tags: [segments]
+      x-stack-visibility: authenticated
+      responses:
+        "204": { description: "Deleted. No body." }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/SegmentNotFound" }
+        "409": { description: "`SEGMENT_IN_USE`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "429": { $ref: "#/components/responses/RateLimited" }
 
   /v1/flags/{key}/history:
@@ -357,11 +470,11 @@ paths:
     get:
       operationId: atc-flags.changes.list
       summary: Change requests of protected environments
-      description: Newest first, only environments the key may see. Also returns the protected environments.
+      description: Newest first, only environments the key may see. Also returns the protected environments, the approval TTL (`APPROVAL_TTL_HOURS`) and the role approvals need (`APPROVER_ROLE`).
       tags: [changes]
       x-stack-visibility: authenticated
       parameters:
-        - { name: status, in: query, required: false, schema: { type: string, enum: [pending, approved, rejected] } }
+        - { name: status, in: query, required: false, schema: { type: string, enum: [pending, approved, rejected, expired] } }
         - { name: key, in: query, required: false, schema: { $ref: "#/components/schemas/FlagKey" } }
         - { name: limit, in: query, required: false, schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|100)$" } }
         - { name: cursor, in: query, required: false, description: Opaque `nextCursor` from the previous page., schema: { type: string, pattern: "^chg_[0-9a-z]{6,12}[0-9a-f]{16}$" } }
@@ -370,7 +483,7 @@ paths:
           description: Requests.
           content:
             application/json:
-              schema: { type: object, required: [items, nextCursor, protectedEnvs], properties: { items: { type: array, items: { $ref: "#/components/schemas/Change" } }, nextCursor: { type: [string, "null"] }, protectedEnvs: { type: array, items: { type: string } } } }
+              schema: { type: object, required: [items, nextCursor, protectedEnvs, approvalTtlHours, approverRole], properties: { items: { type: array, items: { $ref: "#/components/schemas/Change" } }, nextCursor: { type: [string, "null"] }, protectedEnvs: { type: array, items: { type: string } }, approvalTtlHours: { type: integer }, approverRole: { type: string, enum: [read, write, readwrite, admin] } } }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
@@ -381,7 +494,15 @@ paths:
       parameters:
         - $ref: '#/components/parameters/IdempotencyKeyHeader'
       summary: Approve and apply a change request
-      description: Needs a write key and a different actor than the requester (the console names the person in X-Actor and signs it in X-Actor-Signature; ACTOR_KEYS + ACTOR_SIGNING_KEY). Decision and applied state commit together. A request whose environment changed after it was made — a state change, or an archive/reshuffle of the flag — is closed as stale with a history row (`409 CHANGE_STALE`).
+      description: >
+        Needs a key with `APPROVER_ROLE` (default `admin`) and a different actor than the requester (the
+        console names the person in X-Actor and signs it in X-Actor-Signature; ACTOR_KEYS + ACTOR_SIGNING_KEY).
+        When the signature carries the person's role (`r=<role>`), that role must satisfy `APPROVER_ROLE` too,
+        so a console viewer cannot approve through the console's admin key (`403 APPROVER_ROLE_REQUIRED`).
+        Decision and applied state commit together. A request whose environment changed after it was made —
+        a state change, or an archive/reshuffle/prerequisite change of the flag — is closed as stale with a
+        history row (`409 CHANGE_STALE`); one past its `expiresAt` (`APPROVAL_TTL_HOURS`) is closed as
+        expired (`409 CHANGE_EXPIRED`).
       tags: [changes]
       x-stack-visibility: authenticated
       responses:
@@ -392,9 +513,9 @@ paths:
               schema: { type: object, properties: { change: { $ref: "#/components/schemas/Change" }, env: { type: string }, state: { $ref: "#/components/schemas/EnvironmentState" } } }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "400": { description: "`ACTOR_REQUIRED`: a key in ACTOR_KEYS sent no X-Actor.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
-        "403": { description: "`FORBIDDEN` (also an environment-scoped key approving a delete), `SELF_APPROVAL` (the same person, through any key, cannot approve their own request) or `ACTOR_SIGNATURE_INVALID` (X-Actor without a valid, fresh X-Actor-Signature under ACTOR_SIGNING_KEY).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "403": { description: "`FORBIDDEN` (also an environment-scoped key approving a delete), `APPROVER_ROLE_REQUIRED` (key or signed person below `APPROVER_ROLE`), `SELF_APPROVAL` (the same person, through any key, cannot approve their own request) or `ACTOR_SIGNATURE_INVALID` (X-Actor without a valid, fresh X-Actor-Signature under ACTOR_SIGNING_KEY).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "404": { description: "`CHANGE_NOT_FOUND`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
-        "409": { description: "`CHANGE_CLOSED` or `CHANGE_STALE`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "409": { description: "`CHANGE_CLOSED`, `CHANGE_STALE`, `CHANGE_EXPIRED`, or `FLAG_IN_USE` when the approved archive/delete targets a prerequisite of another flag.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "429": { $ref: "#/components/responses/RateLimited" }
 
   /v1/changes/{id}/reject:
@@ -412,7 +533,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { description: "`CHANGE_NOT_FOUND`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
-        "409": { description: "`CHANGE_CLOSED`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "409": { description: "`CHANGE_CLOSED` or `CHANGE_EXPIRED`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "429": { $ref: "#/components/responses/RateLimited" }
 
   /v1/history:
@@ -466,7 +587,9 @@ paths:
         validated against the flag's `kind`; `rules` are validated and normalized by the domain
         layer (ids deduplicated-checked, emails lower-cased, list sizes bounded) — this is why
         `INVALID_RULE` is reachable even though the wire-level JSON Schema for `rules` only checks
-        "array, at most 100 items". In a protected environment (`PROTECTED_ENVS`) nothing is applied:
+        "array, at most 100 items"; a rule may name a `segment` (which must exist) instead of, or
+        next to, its `match`. `variations` makes the flag multivariate in this environment (see
+        `Variation`; not for boolean flags; an empty list clears them). In a protected environment (`PROTECTED_ENVS`) nothing is applied:
         the validated patch becomes a change request (`202`) that a different person approves
         (`POST /v1/changes/{id}/approve`).
       tags: [flags]
@@ -493,7 +616,8 @@ paths:
             application/json:
               schema: { type: object, required: [change], properties: { change: { $ref: "#/components/schemas/Change" } } }
         "400":
-          description: One of `VALIDATION_FAILED` (malformed request shape), `INVALID_VALUE` (`value`/`offValue` does not match the flag's `kind`), or `INVALID_RULE` (a `rules` entry fails validation).
+          description: >
+            One of `VALIDATION_FAILED` (malformed request shape), `INVALID_VALUE` (`value`/`offValue`/a variation value does not match the flag's `kind`, or `variations` is malformed, such as weights not summing to 100, duplicate keys, a boolean flag), or `INVALID_RULE` (a `rules` entry fails validation, including an unknown `segment`).
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorEnvelope" }
@@ -769,6 +893,16 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/ErrorEnvelope" }
           example: { error: { code: FLAG_NOT_FOUND, message: "flag \"checkout-v2\" not found" } }
+    FlagInUse:
+      description: "`FLAG_IN_USE`: other flags list this one as a prerequisite (`details.dependents`); remove the dependency first."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    SegmentNotFound:
+      description: "`SEGMENT_NOT_FOUND`."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
     FlagExists:
       description: A flag with this key already exists (`FLAG_EXISTS`).
       content:
@@ -827,11 +961,11 @@ components:
               type: string
               description: >-
                 Stable machine-readable error code: `VALIDATION_FAILED`, `INVALID_VALUE`, `INVALID_RULE`,
-                `INVALID_CURSOR`, `ACTOR_REQUIRED` (400); `UNAUTHORIZED` (401); `FORBIDDEN`,
-                `ACTOR_SIGNATURE_INVALID`, `SELF_APPROVAL` (403); `FLAG_NOT_FOUND`, `UNKNOWN_ENV`,
-                `CHANGE_NOT_FOUND`, `NOT_FOUND` (unknown route, 404); `FLAG_EXISTS`, `CHANGE_STALE`,
-                `CHANGE_CLOSED`, `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS` (409); `VALUE_TOO_LARGE`
-                (413); `RATE_LIMITED` (429).
+                `INVALID_CURSOR`, `ACTOR_REQUIRED`, `PREREQUISITE_CYCLE` (400); `UNAUTHORIZED` (401); `FORBIDDEN`,
+                `ACTOR_SIGNATURE_INVALID`, `SELF_APPROVAL`, `APPROVER_ROLE_REQUIRED` (403); `FLAG_NOT_FOUND`, `UNKNOWN_ENV`,
+                `CHANGE_NOT_FOUND`, `SEGMENT_NOT_FOUND`, `NOT_FOUND` (unknown route, 404); `FLAG_EXISTS`, `FLAG_IN_USE`,
+                `SEGMENT_EXISTS`, `SEGMENT_IN_USE`, `CHANGE_STALE`, `CHANGE_CLOSED`, `CHANGE_EXPIRED`,
+                `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS` (409); `VALUE_TOO_LARGE` (413); `RATE_LIMITED` (429).
             message: { type: string }
             details: { description: "Present on some errors; shape varies by code." }
 
@@ -842,10 +976,11 @@ components:
         key: { type: string }
         env: { type: string }
         kind: { type: string, enum: [update, copy, flag] }
-        payload: { type: object, description: "The environment patch; for a copy `{ from, fromVersion, state }` — the source as it was when requested, which is what approval applies; for a flag-level change `{ archived? , reshuffle?, delete? }`, applied to every environment on approval." }
-        status: { type: string, enum: [pending, approved, rejected] }
+        payload: { type: object, description: "The environment patch; for a copy `{ from, fromVersion, state }` — the source as it was when requested, which is what approval applies; for a flag-level change `{ archived?, reshuffle?, prerequisites?, delete? }`, applied to every environment on approval." }
+        status: { type: string, enum: [pending, approved, rejected, expired], description: "`expired`: nobody decided within `APPROVAL_TTL_HOURS`; closed by the sweep or at the first decision attempt, `decidedBy` null." }
         requestedBy: { type: string }
         requestedAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time, description: "When a pending request lapses (`requestedAt` + `APPROVAL_TTL_HOURS`)." }
         decidedBy: { type: [string, "null"] }
         decidedAt: { type: [string, "null"], format: date-time }
         note: { type: [string, "null"] }
@@ -909,39 +1044,113 @@ components:
     Rule:
       type: object
       additionalProperties: false
-      required: [id, match, value]
+      required: [id, value]
       properties:
         id: { type: string, pattern: '^[a-z0-9][a-z0-9_-]{0,39}$' }
         name: { type: string, maxLength: 120 }
         match: { $ref: "#/components/schemas/Match" }
+        segment: { $ref: "#/components/schemas/FlagKey", description: "Key of a segment the context must be in (any of the segment's rules fits it). The segment must exist." }
         value: { $ref: "#/components/schemas/AnyValue" }
       description: >
-        The first rule (in array order) whose `match` fits the evaluation context decides the
-        value. Enforced by the domain layer (`ValueCheck.rules`), not the wire-level JSON Schema —
-        a malformed rule surfaces as `400 INVALID_RULE`.
+        The first rule (in array order) that fits the evaluation context decides the value: its
+        `segment` (when named) must contain the context and its `match` (when present) must fit it;
+        at least one of the two is required. Enforced by the domain layer (`ValueCheck.rules`), not
+        the wire-level JSON Schema — a malformed rule surfaces as `400 INVALID_RULE`.
+
+    SegmentRule:
+      type: object
+      additionalProperties: false
+      required: [id, match]
+      properties:
+        id: { type: string, pattern: '^[a-z0-9][a-z0-9_-]{0,39}$' }
+        name: { type: string, maxLength: 120 }
+        match: { $ref: "#/components/schemas/Match" }
+      description: A flag rule without a value; a context in any segment rule's match is in the segment.
+
+    Segment:
+      type: object
+      required: [key, description, rules, version, createdBy, createdAt, updatedBy, updatedAt]
+      properties:
+        key: { $ref: "#/components/schemas/FlagKey" }
+        description: { type: string, maxLength: 500 }
+        rules: { type: array, items: { $ref: "#/components/schemas/SegmentRule" }, maxItems: 100 }
+        version: { type: integer, description: "Bumped on every write to the segment." }
+        createdBy: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedBy: { type: string }
+        updatedAt: { type: string, format: date-time }
+        usedBy: { type: array, items: { $ref: "#/components/schemas/FlagKey" }, description: "Flags whose rules reference the segment in any environment." }
+
+    CreateSegmentBody:
+      type: object
+      additionalProperties: false
+      required: [key]
+      properties:
+        key: { $ref: "#/components/schemas/FlagKey" }
+        description: { type: string, maxLength: 500 }
+        rules: { type: array, maxItems: 100, items: { $ref: "#/components/schemas/SegmentRule" } }
+
+    PatchSegmentBody:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        description: { type: string, maxLength: 500 }
+        rules: { type: array, maxItems: 100, items: { $ref: "#/components/schemas/SegmentRule" }, description: "Replaces the segment's full rule list." }
+
+    Variation:
+      type: object
+      additionalProperties: false
+      required: [key, value, weight]
+      properties:
+        key: { type: string, pattern: '^[a-z0-9][a-z0-9_-]{0,39}$' }
+        value: { $ref: "#/components/schemas/AnyValue" }
+        weight: { type: integer, minimum: 0, maximum: 100 }
+      description: >
+        One arm of a multivariate flag. 2..10 variations per environment, unique keys, values of the
+        flag's kind (not for boolean flags), integer weights summing to 100. An identified context
+        inside the rollout gets the variation whose cumulative weight range holds
+        `sha256(salt + ":v:" + id) % 10000` (compared against `weight * 100`): stable per user and
+        independent of the rollout bucket, so raising the percentage never changes anyone's variation.
+        Anonymous contexts get the plain `value` (reason `default`).
+
+    Prerequisite:
+      type: object
+      additionalProperties: false
+      required: [flagKey]
+      properties:
+        flagKey: { $ref: "#/components/schemas/FlagKey" }
+        variation: { type: string, pattern: '^[a-z0-9][a-z0-9_-]{0,39}$', description: "When set, the prerequisite must evaluate to this variation; otherwise any on-side result (`rule`, `default`, `rollout`, `variation`) satisfies it." }
+      description: >
+        A flag this flag depends on, in the same environment. When any prerequisite is off for the
+        context (disabled, excluded, missing, or itself blocked by a prerequisite), the flag serves
+        `offValue` with reason `prerequisite`. At most 10 per flag; cycles are refused on write.
 
     EnvironmentState:
       type: object
-      required: [enabled, value, offValue, percentage, rules, version, updatedBy, updatedAt]
+      required: [enabled, value, offValue, percentage, rules, variations, version, updatedBy, updatedAt]
       properties:
         enabled: { type: boolean }
         value: { allOf: [{ $ref: "#/components/schemas/AnyValue" }], description: "Served when enabled and inside the rollout, or when a rule matches." }
         offValue: { allOf: [{ $ref: "#/components/schemas/AnyValue" }], description: "Served when disabled, or outside the rollout, with no matching rule." }
         percentage: { type: integer, minimum: 0, maximum: 100, description: "Share of identified contexts (by userId, else email) that receive `value` outside any matching rule." }
         rules: { type: array, items: { $ref: "#/components/schemas/Rule" }, maxItems: 100 }
+        variations: { type: array, items: { $ref: "#/components/schemas/Variation" }, maxItems: 10, description: "Empty for a plain flag." }
         version: { type: integer, description: "This environment's change counter; bumped on every write that touches it." }
         updatedBy: { type: string }
         updatedAt: { type: string, format: date-time }
 
     Flag:
       type: object
-      required: [key, kind, description, tags, archived, createdBy, createdAt, updatedAt]
+      required: [key, kind, description, tags, archived, prerequisites, stale, createdBy, createdAt, updatedAt]
       properties:
         key: { $ref: "#/components/schemas/FlagKey" }
         kind: { $ref: "#/components/schemas/FlagKind" }
         description: { type: string, maxLength: 500 }
         tags: { type: array, items: { type: string }, maxItems: 20 }
         archived: { type: boolean }
+        prerequisites: { type: array, items: { $ref: "#/components/schemas/Prerequisite" }, maxItems: 10 }
+        stale: { type: boolean, description: "Active, older than `STALE_AFTER_DAYS`, and either not evaluated (evaluate or snapshot, any environment) since then or enabled at 100 % in every environment since before then: a candidate for removal." }
         createdBy: { type: string }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
@@ -962,6 +1171,7 @@ components:
         value: { allOf: [{ $ref: "#/components/schemas/AnyValue" }], description: "Initial `value` for every environment. Defaults to the kind's on-default (`true` for boolean, `\"\"` for string, `0` for number, `null` for json)." }
         offValue: { allOf: [{ $ref: "#/components/schemas/AnyValue" }], description: "Initial `offValue` for every environment. Defaults to the kind's zero value." }
         enabled: { type: boolean, description: "Initial `enabled` for every environment. Default false." }
+        prerequisites: { type: array, items: { $ref: "#/components/schemas/Prerequisite" }, maxItems: 10 }
 
     PatchFlagBody:
       type: object
@@ -972,6 +1182,7 @@ components:
         tags: { type: array, items: { type: string, minLength: 1, maxLength: 40 }, maxItems: 20 }
         archived: { type: boolean }
         reshuffle: { type: boolean, description: "Generate a new rollout salt, reshuffling every percentage-rollout bucket." }
+        prerequisites: { type: array, items: { $ref: "#/components/schemas/Prerequisite" }, maxItems: 10, description: "Replaces the prerequisite list." }
 
     PatchEnvBody:
       type: object
@@ -987,15 +1198,20 @@ components:
           maxItems: 100
           items: { $ref: "#/components/schemas/Rule" }
           description: Replaces the environment's full rule list. See `Rule` for the effective, domain-enforced shape.
+        variations:
+          type: array
+          maxItems: 10
+          items: { $ref: "#/components/schemas/Variation" }
+          description: Replaces the environment's variations; `[]` makes the flag plain again.
 
     HistoryEntry:
       type: object
       required: [seq, key, env, action, actor, before, after, at]
       properties:
         seq: { type: integer, description: Position in the history log (log rows expose `seq`, never `id`). }
-        key: { type: string }
-        env: { type: [string, "null"], description: "null for flag-level actions (flag.create/update/delete); an environment name for env.update/env.copy." }
-        action: { type: string, enum: ["flag.create", "flag.update", "flag.delete", "env.update", "env.copy"] }
+        key: { type: string, description: "The flag key, or `segment:<key>` for segment actions." }
+        env: { type: [string, "null"], description: "null for flag-level and segment actions; an environment name for env.update/env.copy and change.* rows." }
+        action: { type: string, enum: ["flag.create", "flag.update", "flag.delete", "env.update", "env.copy", "change.requested", "change.rejected", "change.expired", "segment.create", "segment.update", "segment.delete"] }
         actor: { type: string, description: "The API key id that made the change, or `<key>/<person>` for a signed console actor." }
         before: { description: "Prior state snapshot, or null when there was none (e.g. flag.create)." }
         after: { description: "New state snapshot, or null when the action removed state (e.g. flag.delete)." }
@@ -1026,13 +1242,16 @@ components:
 
     EvaluationReason:
       type: string
-      enum: [disabled, rule, default, rollout, excluded, missing]
+      enum: [disabled, rule, default, rollout, excluded, missing, variation, prerequisite]
       description: >
         disabled: the flag is off in this environment. rule: a targeting rule matched (`ruleId`
-        set). default: percentage is 100, no rollout needed. rollout: the context's stable bucket
-        fell inside `percentage`. excluded: identified but bucketed outside `percentage`, or no
-        identifying `userId`/`email` was given. missing: the key was explicitly requested but does
-        not exist (or is archived) in this environment.
+        set). default: percentage is 100, no rollout needed (or an anonymous context on a
+        multivariate flag). rollout: the context's stable bucket fell inside `percentage`.
+        variation: inside the rollout, split into a multivariate arm (`variation` set). excluded:
+        identified but bucketed outside `percentage`, or no identifying `userId`/`email` was given.
+        prerequisite: a prerequisite flag is off for this context (`prerequisite` names it); `offValue`
+        served. missing: the key was explicitly requested but does not exist (or is archived) in this
+        environment.
 
     EvaluationDetail:
       type: object
@@ -1041,6 +1260,8 @@ components:
         value: { $ref: "#/components/schemas/AnyValue" }
         reason: { $ref: "#/components/schemas/EvaluationReason" }
         ruleId: { type: string, description: "Present only when reason is \"rule\"." }
+        variation: { type: string, description: "Present only when reason is \"variation\"." }
+        prerequisite: { type: string, description: "Present only when reason is \"prerequisite\": the flag that blocked." }
 
     EvaluateResultSimple:
       type: object
@@ -1066,7 +1287,7 @@ components:
 
     SnapshotFlag:
       type: object
-      required: [kind, salt, enabled, value, offValue, percentage, rules]
+      required: [kind, salt, prerequisites, enabled, value, offValue, percentage, rules, variations]
       properties:
         kind: { $ref: "#/components/schemas/FlagKind" }
         salt:
@@ -1080,10 +1301,12 @@ components:
         offValue: { $ref: "#/components/schemas/AnyValue" }
         percentage: { type: integer, minimum: 0, maximum: 100 }
         rules: { type: array, items: { $ref: "#/components/schemas/Rule" } }
+        variations: { type: array, items: { $ref: "#/components/schemas/Variation" } }
+        prerequisites: { type: array, items: { $ref: "#/components/schemas/Prerequisite" }, description: "A local evaluator resolves these against the other flags of the same snapshot." }
 
     Snapshot:
       type: object
-      required: [env, version, flags]
+      required: [env, version, flags, segments]
       properties:
         env: { type: string }
         version: { type: integer }
@@ -1091,17 +1314,24 @@ components:
           type: object
           description: Flag key -> full evaluable state, for every non-archived flag in the environment.
           additionalProperties: { $ref: "#/components/schemas/SnapshotFlag" }
+        segments:
+          type: object
+          description: Segment key -> `{ rules }`, so rules naming a `segment` can be resolved locally.
+          additionalProperties: { type: object, required: [rules], properties: { rules: { type: array, items: { $ref: "#/components/schemas/SegmentRule" } } } }
 
     Stats:
       type: object
-      required: [flags, environments]
+      required: [flags, segments, changes, environments]
       properties:
         flags:
           type: object
-          required: [total, archived]
+          required: [total, archived, stale]
           properties:
             total: { type: integer }
             archived: { type: integer }
+            stale: { type: integer, description: "Flags with `stale: true`." }
+        segments: { type: integer }
+        changes: { type: object, required: [pending], properties: { pending: { type: integer } } }
         environments:
           type: array
           items:

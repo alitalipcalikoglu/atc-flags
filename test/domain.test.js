@@ -7,7 +7,7 @@ import { testService } from './helpers.js';
 
 test('Evaluator: order of decisions and stable buckets', () => {
   /** @type {import('../src/types.js').EnvState} */
-  const base = { enabled: true, value: 'on', offValue: 'off', percentage: 100, rules: [{ id: 'vip', match: { emails: ['vip@x.com'] }, value: 'vip' }, { id: 'pro', match: { attrs: { plan: ['pro', 'team'] } }, value: 'pro' }] };
+  const base = { enabled: true, value: 'on', offValue: 'off', percentage: 100, variations: [], rules: [{ id: 'vip', match: { emails: ['vip@x.com'] }, value: 'vip' }, { id: 'pro', match: { attrs: { plan: ['pro', 'team'] } }, value: 'pro' }] };
   assert.deepEqual(Evaluator.evaluate({ ...base, enabled: false }, 's', { userId: 'u' }), { value: 'off', reason: 'disabled' });
   assert.deepEqual(Evaluator.evaluate(base, 's', { email: 'VIP@x.com' }), { value: 'vip', reason: 'rule', ruleId: 'vip' });
   assert.deepEqual(Evaluator.evaluate(base, 's', { userId: 'u', attrs: { plan: 'team' } }), { value: 'pro', reason: 'rule', ruleId: 'pro' });

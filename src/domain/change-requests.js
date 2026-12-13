@@ -12,9 +12,10 @@ import { FlagService } from './flag-service.js';
  * @property {'update'|'copy'|'flag'} kind
  * @property {string} payload        JSON: the env patch; for a copy `{ from, fromVersion, state }`, the source as it was when requested.
  * @property {number} base_updated   version of the environment state when the change was requested (any change bumps it).
- * @property {'pending'|'approved'|'rejected'} status
+ * @property {'pending'|'approved'|'rejected'|'expired'} status
  * @property {string} requested_by
  * @property {number} requested_at
+ * @property {number|null} expires_at     When a pending request lapses (APPROVAL_TTL_HOURS after the request); null on rows older than the column.
  * @property {string|null} decided_by
  * @property {number|null} decided_at
  * @property {string|null} note
@@ -23,27 +24,60 @@ import { FlagService } from './flag-service.js';
 /**
  * Two-person rule for protected environments (PROTECTED_ENVS): a change there is stored as a
  * request; a different actor approves (applies) or rejects it. A request whose environment changed
- * meanwhile is stale and must be made again, so nobody approves something they did not see.
+ * meanwhile is stale and must be made again, so nobody approves something they did not see. A
+ * request nobody decides within `APPROVAL_TTL_HOURS` expires: approving stale permissions days
+ * later is exactly what the rule exists to prevent.
  */
 export class ChangeRequests {
+  static DEFAULT_TTL_MS = 72 * 3_600_000;
+
   /**
    * @param {object} deps
    * @param {Database} deps.db
    * @param {FlagService} deps.service
    * @param {string[]} deps.protectedEnvs
+   * @param {number} [deps.ttlMs]  How long a pending request may wait for a decision.
    */
-  constructor({ db, service, protectedEnvs }) {
+  constructor({ db, service, protectedEnvs, ttlMs = ChangeRequests.DEFAULT_TTL_MS }) {
     this.db = db;
     this.service = service;
     this.protectedEnvs = protectedEnvs;
+    this.ttlMs = ttlMs;
     this.stmt = {
-      insert: db.prepare('INSERT INTO changes (id, flag_key, env, kind, payload, base_updated, status, requested_by, requested_at) VALUES (?, ?, ?, ?, ?, ?, \'pending\', ?, ?)'),
+      insert: db.prepare('INSERT INTO changes (id, flag_key, env, kind, payload, base_updated, status, requested_by, requested_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, \'pending\', ?, ?, ?)'),
       get: db.prepare('SELECT * FROM changes WHERE id = ?'),
       decide: db.prepare('UPDATE changes SET status = ?, decided_by = ?, decided_at = ?, note = ? WHERE id = ? AND status = \'pending\''),
       pendingCount: db.prepare('SELECT COUNT(*) AS n FROM changes WHERE status = \'pending\''),
       pendingFor: db.prepare('SELECT * FROM changes WHERE flag_key = ? AND status = \'pending\''),
+      // Rows from before the column have no expires_at: they lapse ttl after their request time.
+      lapsed: db.prepare('SELECT * FROM changes WHERE status = \'pending\' AND COALESCE(expires_at, requested_at + ?) <= ?'),
       purge: db.prepare('DELETE FROM changes WHERE status != \'pending\' AND decided_at < ?'),
     };
+  }
+
+  /** When a request made at `requestedAt` lapses. @param {ChangeRow} c */
+  expiresAt(c) {
+    return c.expires_at ?? Number(c.requested_at) + this.ttlMs;
+  }
+
+  /**
+   * Close every pending request past its expiry (status `expired`, history row). Run by the
+   * maintenance sweep and before any decision, so a lapsed request is never approved.
+   * @param {number} [now]
+   * @returns {number} How many expired.
+   */
+  expire(now = Date.now()) {
+    const rows = /** @type {ChangeRow[]} */ (this.stmt.lapsed.all(this.ttlMs, now));
+    if (!rows.length) return 0;
+    const run = () => {
+      for (const c of rows) {
+        const note = `expired: no decision within ${Math.round(this.ttlMs / 3_600_000)} h`;
+        this.stmt.decide.run('expired', null, now, note, c.id);
+        this.service.history.record({ key: c.flag_key, env: c.env, action: 'change.expired', actor: 'system', before: null, after: { change: c.id, note } }, now);
+      }
+      return rows.length;
+    };
+    return this.db.inTransaction ? run() : this.db.transaction(run);
   }
 
   /** @param {string} env */
@@ -57,9 +91,10 @@ export class ChangeRequests {
     const row = this.service.envState(key, env);
     if (kind === 'update') this.service.validateEnvPatch(key, /** @type {any} */ (payload));
     else if (kind === 'flag') {
-      // Archive, reshuffle or delete: it touches every environment, so the protected one reviews it.
+      // Archive, reshuffle, prerequisites or delete: it touches every environment, so the protected one reviews it.
       const keys = Object.keys(payload).filter((k) => payload[k] !== undefined);
-      if (!keys.length || keys.some((k) => !['archived', 'reshuffle', 'delete'].includes(k))) throw new FlagError('INVALID_VALUE', 'a flag change request carries archived, reshuffle or delete', { where: 'payload' });
+      if (!keys.length || keys.some((k) => !['archived', 'reshuffle', 'delete', 'prerequisites'].includes(k))) throw new FlagError('INVALID_VALUE', 'a flag change request carries archived, reshuffle, prerequisites or delete', { where: 'payload' });
+      if (payload.prerequisites !== undefined) payload = { ...payload, prerequisites: this.service.validatePrerequisites(key, payload.prerequisites) };
     } else {
       // A copy is reviewed as the source looked now: the snapshot is what gets applied, never the source at approval time.
       const src = this.service.envState(key, /** @type {string} */ (payload.from));
@@ -67,7 +102,7 @@ export class ChangeRequests {
     }
     const id = Ids.create('chg', now);
     this.db.transaction(() => {
-      this.stmt.insert.run(id, key, env, kind, JSON.stringify(payload), Number(row.version), actor, now);
+      this.stmt.insert.run(id, key, env, kind, JSON.stringify(payload), Number(row.version), actor, now, now + this.ttlMs);
       this.service.history.record({ key, env, action: 'change.requested', actor, before: FlagService.state(row), after: { change: id, kind, ...payload } }, now);
     });
     return this.get(id);
@@ -92,7 +127,7 @@ export class ChangeRequests {
    * @param {string} id @param {string} actor @param {number} [now]
    */
   approve(id, actor, now = Date.now()) {
-    const c = this.#pending(id);
+    const c = this.#pending(id, now);
     if (ChangeRequests.samePerson(c.requested_by, actor)) throw new FlagError('SELF_APPROVAL', 'a change needs the approval of someone other than its requester');
     const current = this.service.envState(c.flag_key, c.env);
     const payload = JSON.parse(c.payload);
@@ -154,7 +189,7 @@ export class ChangeRequests {
    * @param {string} id @param {string} actor @param {string|null} note @param {number} [now]
    */
   reject(id, actor, note, now = Date.now()) {
-    const c = this.#pending(id);
+    const c = this.#pending(id, now);
     this.db.transaction(() => {
       this.stmt.decide.run('rejected', actor, now, note, id);
       this.service.history.record({ key: c.flag_key, env: c.env, action: 'change.rejected', actor, before: null, after: { change: id, note } }, now);
@@ -164,7 +199,7 @@ export class ChangeRequests {
 
   /**
    * Newest first.
-   * @param {{ status?: 'pending'|'approved'|'rejected', key?: string, envs?: string[]|null, limit: number, before?: string }} q  `before`: id cursor (ids sort by creation time).
+   * @param {{ status?: 'pending'|'approved'|'rejected'|'expired', key?: string, envs?: string[]|null, limit: number, before?: string }} q  `before`: id cursor (ids sort by creation time).
    * @returns {ChangeRow[]}
    */
   list(q) {
@@ -179,9 +214,14 @@ export class ChangeRequests {
 
   pendingCount() { return Number(/** @type {{ n: number }} */ (this.stmt.pendingCount.get()).n); }
 
-  /** @param {string} id */
-  #pending(id) {
-    const c = this.get(id);
+  /** A pending, unexpired request; a lapsed one is closed here and refused. @param {string} id @param {number} now */
+  #pending(id, now) {
+    let c = this.get(id);
+    if (c.status === 'pending' && this.expiresAt(c) <= now) {
+      this.expire(now);
+      c = this.get(id);
+      throw new FlagError('CHANGE_EXPIRED', `change "${id}" expired without a decision; request it again`);
+    }
     if (c.status !== 'pending') throw new FlagError('CHANGE_CLOSED', `change "${id}" is already ${c.status}`);
     return c;
   }

@@ -16,13 +16,16 @@ fcurl $FLAGS/metrics
 ```
 flags_total{state="active"} 42
 flags_total{state="archived"} 7
+flags_stale_total 3
+flags_segments_total 4
+flags_changes_pending 1
 flags_enabled{env="prod"} 30
 flags_env_version{env="prod"} 913
 flags_evaluations_total{env="prod"} 188120
 flags_process_uptime_seconds 86400
 ```
 
-`flags_evaluations_total` counts evaluation requests (not flags) over the lifetime of the database: kept in memory and written every 10 seconds and at shutdown, so a crash loses at most 10 seconds and a restart does not reset the counter.
+`flags_stale_total` is the number of active flags nobody evaluated, or that have been fully on everywhere, for `STALE_AFTER_DAYS` (see [stale-flags.md](stale-flags.md)); `flags_changes_pending` is the approval queue. `flags_evaluations_total` counts evaluation requests (not flags) over the lifetime of the database: kept in memory and written every 10 seconds and at shutdown, so a crash loses at most 10 seconds and a restart does not reset the counter.
 
 ## Environment
 

@@ -21,8 +21,12 @@ test('two-person rule: prod changes wait for another person; self-approval, stal
   assert.deepEqual([res.statusCode, res.json().error.code], [403, 'SELF_APPROVAL']);
   res = await app.inject({ method: 'POST', url: `/v1/changes/${req.id}/approve`, headers: bearer(RW_KEY) });
   assert.deepEqual([res.statusCode, res.json().error.code], [400, 'ACTOR_REQUIRED'], 'an ACTOR_KEYS key cannot act nameless and so approve as "the key"');
-  res = await app.inject({ method: 'POST', url: `/v1/changes/${req.id}/approve`, headers: { ...bearer(WRITE_KEY), ...actorHeaders('ada', 'deployer') } });
-  assert.deepEqual([res.statusCode, res.json().error.code], [403, 'SELF_APPROVAL'], 'the same person through another ACTOR_KEYS key is still the requester');
+  res = await app.inject({ method: 'POST', url: `/v1/changes/${req.id}/approve`, headers: { ...bearer(WRITE_KEY), ...actorHeaders('grace', 'deployer') } });
+  assert.deepEqual([res.statusCode, res.json().error.code], [403, 'APPROVER_ROLE_REQUIRED'], 'a write key is below APPROVER_ROLE (admin by default)');
+  res = await app.inject({ method: 'POST', url: `/v1/changes/${req.id}/approve`, headers: { ...bearer(RW_KEY), ...actorHeaders('grace', 'console', Date.now(), 'viewer') } });
+  assert.deepEqual([res.statusCode, res.json().error.code], [403, 'APPROVER_ROLE_REQUIRED'], 'a signed role below APPROVER_ROLE is refused even through the admin key');
+  res = await app.inject({ method: 'POST', url: `/v1/changes/${req.id}/approve`, headers: { ...bearer(RW_KEY), ...actorHeaders('ada', 'console', Date.now(), 'admin') } });
+  assert.deepEqual([res.statusCode, res.json().error.code], [403, 'SELF_APPROVAL'], 'the same person with a signed admin role is still the requester');
   res = await call('POST', `/v1/changes/${req.id}/approve`, {}, 'grace');
   assert.equal(res.statusCode, 200, res.body);
   assert.deepEqual([res.json().change.status, res.json().change.decidedBy, res.json().state.enabled, res.json().state.percentage], ['approved', 'console/grace', true, 10]);
@@ -56,7 +60,7 @@ test('two-person rule: prod changes wait for another person; self-approval, stal
 });
 
 test('two-person rule: the approver needs access to the source environment of a copy', async (t) => {
-  const { app } = await buildApp({ PROTECTED_ENVS: 'prod', ACTOR_KEYS: 'console', ACTOR_SIGNING_KEY, FLAGS_API_KEYS: `console:${RW_KEY},prodonly:${'q'.repeat(40)}:readwrite:prod` });
+  const { app } = await buildApp({ PROTECTED_ENVS: 'prod', ACTOR_KEYS: 'console', ACTOR_SIGNING_KEY, FLAGS_API_KEYS: `console:${RW_KEY}:admin,prodonly:${'q'.repeat(40)}:admin:prod` });
   t.after(() => app.close());
   const h = { ...bearer(RW_KEY), ...actorHeaders('ada'), 'content-type': 'application/json' };
   await app.inject({ method: 'POST', url: '/v1/flags', payload: { key: 'f.one', kind: 'boolean' }, headers: h });
@@ -177,7 +181,7 @@ test('mixed PATCH bodies are refused in PROTECTED_ENVS rather than silently drop
 
 test('deleting a flag closes its pending changes; an environment-scoped key cannot approve a delete; decided changes are purged', async (t) => {
   const prodKey = 'q'.repeat(40);
-  const { app, changes, history } = await buildApp({ PROTECTED_ENVS: 'prod', ACTOR_KEYS: 'console', ACTOR_SIGNING_KEY, FLAGS_API_KEYS: `console:${RW_KEY},prodonly:${prodKey}:readwrite:prod` });
+  const { app, changes, history } = await buildApp({ PROTECTED_ENVS: 'prod', ACTOR_KEYS: 'console', ACTOR_SIGNING_KEY, FLAGS_API_KEYS: `console:${RW_KEY}:admin,prodonly:${prodKey}:admin:prod` });
   t.after(() => app.close());
   const call = (/** @type {string} */ method, /** @type {string} */ url, /** @type {any} */ payload = undefined, person = 'ada') => app.inject({ method: /** @type {any} */ (method), url, payload, headers: { ...bearer(RW_KEY), ...actorHeaders(person), ...(payload === undefined ? {} : { 'content-type': 'application/json' }) } });
   await call('POST', '/v1/flags', { key: 'gone.soon', kind: 'boolean' });

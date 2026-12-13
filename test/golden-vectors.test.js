@@ -48,7 +48,7 @@ test('golden vectors: threshold pair is genuinely one bucket apart', () => {
 // "bucket() < percentage*100 is always true at 100", which the bucket-level vectors above already cover.
 test('golden vectors (named regression): Evaluator.evaluate() short-circuits percentage>=100 before bucketing', () => {
   /** @type {import('../src/types.js').EnvState} */
-  const state = { enabled: true, value: 'on', offValue: 'off', percentage: 100, rules: [] };
+  const state = { enabled: true, value: 'on', offValue: 'off', percentage: 100, rules: [], variations: [] };
   assert.deepEqual(Evaluator.evaluate(state, 'any-salt', { userId: 'anyone' }), { value: 'on', reason: 'default' });
 });
 
@@ -57,7 +57,7 @@ test('golden vectors (named regression): Evaluator.evaluate() short-circuits per
 // happily hashes an empty string (see the empty-id vector in golden-vectors.json).
 test('golden vectors (named regression): Evaluator.evaluate() short-circuits empty id before bucketing', () => {
   /** @type {import('../src/types.js').EnvState} */
-  const state = { enabled: true, value: 'on', offValue: 'off', percentage: 50, rules: [] };
+  const state = { enabled: true, value: 'on', offValue: 'off', percentage: 50, rules: [], variations: [] };
   assert.deepEqual(Evaluator.evaluate(state, 'any-salt', {}), { value: 'off', reason: 'excluded' });
   assert.deepEqual(Evaluator.evaluate(state, 'any-salt', { userId: '' }), { value: 'off', reason: 'excluded' });
 });

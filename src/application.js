@@ -9,6 +9,8 @@ import { FlagsApi } from './http/flags-api.js';
 import { Maintenance } from './maintenance.js';
 import { FlagStore } from './store/flag-store.js';
 import { HistoryStore } from './store/history-store.js';
+import { SegmentStore } from './store/segment-store.js';
+import { SegmentService } from './domain/segment-service.js';
 import { EventPublisher } from './events/event-publisher.js';
 
 /**
@@ -25,7 +27,10 @@ export class Application {
     this.db = new Database(config.dbPath, { backupDir: config.dbBackupDir });
     this.flags = new FlagStore(this.db);
     this.history = new HistoryStore(this.db);
-    this.service = new FlagService({ db: this.db, flags: this.flags, history: this.history, check: new ValueCheck(config.maxValueBytes), environments: config.environments, publisher: this.publisher, protectedEnvs: config.protectedEnvs });
+    this.segments = new SegmentStore(this.db);
+    const check = new ValueCheck(config.maxValueBytes);
+    this.service = new FlagService({ db: this.db, flags: this.flags, history: this.history, check, environments: config.environments, publisher: this.publisher, protectedEnvs: config.protectedEnvs, segments: this.segments, staleAfterDays: config.staleAfterDays });
+    this.segmentService = new SegmentService({ db: this.db, segments: this.segments, flags: this.flags, history: this.history, check, environments: config.environments, publisher: this.publisher });
     /** @type {import('fastify').FastifyInstance|null} */
     this.app = null;
     /** @type {Maintenance|null} */
@@ -51,7 +56,7 @@ export class Application {
 
   async start() {
     const { config } = this;
-    const api = new FlagsApi({ config, audit: this.audit, publisher: this.publisher, service: this.service, flags: this.flags, history: this.history, db: this.db, version: this.version });
+    const api = new FlagsApi({ config, audit: this.audit, publisher: this.publisher, service: this.service, segmentService: this.segmentService, flags: this.flags, history: this.history, db: this.db, version: this.version });
     const app = await api.build();
     this.app = app;
     this.maintenance = new Maintenance({ history: this.history, changes: api.changes, log: app.log.child({ component: 'maintenance' }), options: { historyRetentionDays: config.historyRetentionDays } });

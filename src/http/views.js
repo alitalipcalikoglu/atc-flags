@@ -14,12 +14,23 @@ export class Views {
   /**
    * @param {FlagRow} f
    * @param {EnvRow[]} [envs]
+   * @param {boolean} [stale]
    */
-  static flag(f, envs) {
+  static flag(f, envs, stale = false) {
     return {
       key: f.key, kind: f.kind, description: f.description, tags: /** @type {string[]} */ (JSON.parse(f.tags)), archived: f.archived === 1,
+      prerequisites: FlagService.prerequisitesOf(f), stale,
       createdBy: f.created_by, createdAt: Views.iso(f.created_at), updatedAt: Views.iso(f.updated_at),
       ...(envs ? { environments: Object.fromEntries(envs.map((e) => [e.env, Views.env(e)])) } : {}),
+    };
+  }
+
+  /** @param {import('../types.js').SegmentRow} s @param {string[]} [usedBy] */
+  static segment(s, usedBy) {
+    return {
+      key: s.key, description: s.description, rules: JSON.parse(s.rules), version: Number(s.version),
+      createdBy: s.created_by, createdAt: Views.iso(s.created_at), updatedBy: s.updated_by, updatedAt: Views.iso(s.updated_at),
+      ...(usedBy ? { usedBy } : {}),
     };
   }
 
@@ -28,9 +39,9 @@ export class Views {
     return { ...FlagService.state(e), version: Number(e.version), updatedBy: e.updated_by, updatedAt: Views.iso(e.updated_at) };
   }
 
-  /** @param {import('../domain/change-requests.js').ChangeRow} c */
-  static change(c) {
-    return { id: c.id, key: c.flag_key, env: c.env, kind: c.kind, payload: JSON.parse(c.payload), status: c.status, requestedBy: c.requested_by, requestedAt: Views.iso(c.requested_at), decidedBy: c.decided_by, decidedAt: c.decided_at === null ? null : Views.iso(c.decided_at), note: c.note };
+  /** @param {import('../domain/change-requests.js').ChangeRow} c @param {number} expiresAt */
+  static change(c, expiresAt) {
+    return { id: c.id, key: c.flag_key, env: c.env, kind: c.kind, payload: JSON.parse(c.payload), status: c.status, requestedBy: c.requested_by, requestedAt: Views.iso(c.requested_at), expiresAt: Views.iso(expiresAt), decidedBy: c.decided_by, decidedAt: c.decided_at === null ? null : Views.iso(c.decided_at), note: c.note };
   }
 
   /** @param {HistoryRow} h */

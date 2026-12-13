@@ -33,6 +33,9 @@ export class Config {
     this.protectedEnvs = v.protectedEnvs;
     this.actorKeys = v.actorKeys;
     this.actorSigningKey = v.actorSigningKey;
+    this.approvalTtlHours = v.approvalTtlHours;
+    this.approverRole = v.approverRole;
+    this.staleAfterDays = v.staleAfterDays;
     Object.freeze(this);
   }
 
@@ -88,7 +91,16 @@ export class Config {
       protectedEnvs: Config.#subset(r.list('PROTECTED_ENVS'), environments, 'PROTECTED_ENVS'),
       actorKeys,
       actorSigningKey: actorSigningKey || null,
+      approvalTtlHours: r.integer('APPROVAL_TTL_HOURS', 72, { min: 1, max: 8_760 }),
+      approverRole: Config.#parseRole(r.optional('APPROVER_ROLE') || 'admin'),
+      staleAfterDays: r.integer('STALE_AFTER_DAYS', 30, { min: 1, max: 3_650 }),
     });
+  }
+
+  /** @param {string} raw @returns {KeyRole} */
+  static #parseRole(raw) {
+    if (!CoreApiKeyAuth.ROLES.includes(/** @type {any} */ (raw))) throw new ConfigError(`APPROVER_ROLE must be one of ${CoreApiKeyAuth.ROLES.join(', ')}`);
+    return /** @type {KeyRole} */ (raw);
   }
 
   /** @param {string[]} list @param {string[]} environments @param {string} name */

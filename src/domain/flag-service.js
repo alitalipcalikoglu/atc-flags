@@ -1,17 +1,22 @@
 import { randomBytes } from 'node:crypto';
 import { FlagError } from './errors.js';
 import { Evaluator } from './evaluator.js';
+import { ValueCheck } from './value-check.js';
 
 /** @typedef {import('../db.js').Database} Database */
 /** @typedef {import('../store/flag-store.js').FlagStore} FlagStore */
 /** @typedef {import('../store/history-store.js').HistoryStore} HistoryStore */
-/** @typedef {import('./value-check.js').ValueCheck} ValueCheck */
 /** @typedef {import('../types.js').FlagRow} FlagRow */
 /** @typedef {import('../types.js').EnvRow} EnvRow */
 /** @typedef {import('../types.js').EnvState} EnvState */
 /** @typedef {import('../types.js').FlagKind} FlagKind */
 /** @typedef {import('../types.js').Context} Context */
 /** @typedef {import('../types.js').Evaluation} Evaluation */
+/** @typedef {import('../types.js').Prerequisite} Prerequisite */
+/** @typedef {import('../types.js').SegmentRule} SegmentRule */
+/** @typedef {import('../store/segment-store.js').SegmentStore} SegmentStore */
+/** @typedef {{ salt: string, kind: FlagKind, prerequisites: Prerequisite[], state: EnvState }} CachedFlag */
+/** @typedef {{ version: number, states: Map<string, CachedFlag>, segments: Map<string, SegmentRule[]> }} EnvCache */
 
 /**
  * @typedef {object} CreateInput
@@ -22,6 +27,7 @@ import { Evaluator } from './evaluator.js';
  * @property {unknown} [value]      Initial `value` for every environment (kind default otherwise).
  * @property {unknown} [offValue]   Initial `offValue` for every environment.
  * @property {boolean} [enabled]    Initial `enabled` for every environment (default false).
+ * @property {unknown} [prerequisites]  Flags this one depends on (see {@link Prerequisite}).
  */
 
 /** Use-cases: flag lifecycle, per-environment state, evaluation, snapshots, history. */
@@ -37,8 +43,10 @@ export class FlagService {
    * @param {string[]} deps.environments
    * @param {{ publish: (type: string, data?: unknown) => boolean }} [deps.publisher]
    * @param {string[]} [deps.protectedEnvs]
+   * @param {SegmentStore} [deps.segments]
+   * @param {number} [deps.staleAfterDays]
    */
-  constructor({ db, flags, history, check, environments, publisher, protectedEnvs = [] }) {
+  constructor({ db, flags, history, check, environments, publisher, protectedEnvs = [], segments, staleAfterDays = 30 }) {
     /** Environments a new flag never starts enabled in: turning it on there is a reviewed change. */
     this.protectedEnvs = protectedEnvs;
     this.db = db;
@@ -46,11 +54,21 @@ export class FlagService {
     this.history = history;
     this.check = check;
     this.environments = environments;
+    this.segments = segments ?? null;
+    this.staleAfterDays = staleAfterDays;
     this.publisher = publisher ?? { publish: () => false };
     /** Evaluations since the last flush, per environment (the rest is in `eval_counts`). @type {Map<string, number>} */
     this.evaluations = new Map();
-    /** Cached environment states keyed by env; invalidated by version. @type {Map<string, { version: number, states: Map<string, { salt: string, kind: FlagKind, state: EnvState }> }>} */
+    /** Latest evaluation time per flag since the last flush (the rest is in `flag_evals`). @type {Map<string, number>} */
+    this.lastEvaluated = new Map();
+    /** Cached environment states keyed by env; invalidated by version. @type {Map<string, EnvCache>} */
     this.cache = new Map();
+  }
+
+  /** Resolver flag rules use to check `segment` references. @returns {(key: string) => boolean} */
+  get segmentExists() {
+    const store = this.segments;
+    return store ? (key) => store.exists(key) : () => false;
   }
 
   /** @param {FlagKind} kind */
@@ -78,17 +96,18 @@ export class FlagService {
     if (this.flags.flag(input.key)) throw new FlagError('FLAG_EXISTS', `flag "${input.key}" already exists`);
     const value = this.check.value(input.kind, input.value ?? FlagService.defaultOn(input.kind), 'value');
     const offValue = this.check.value(input.kind, input.offValue ?? FlagService.defaultValue(input.kind), 'offValue');
+    const prerequisites = input.prerequisites === undefined ? [] : this.validatePrerequisites(input.key, input.prerequisites);
     const created = this.db.transaction(() => {
       const row = this.flags.insertFlag({
         key: input.key, kind: input.kind, description: input.description ?? '', tags: FlagService.#tags(input.tags), archived: 0,
-        rollout_salt: randomBytes(8).toString('hex'), created_by: actor, created_at: now, updated_at: now,
+        rollout_salt: randomBytes(8).toString('hex'), prerequisites: JSON.stringify(prerequisites), created_by: actor, created_at: now, updated_at: now,
       });
       for (const env of this.environments) {
-        this.flags.insertEnv({ key: row.key, env, enabled: input.enabled && !this.protectedEnvs.includes(env) ? 1 : 0, value: JSON.stringify(value), off_value: JSON.stringify(offValue), percentage: 100, rules: '[]', updated_by: actor, updated_at: now });
+        this.flags.insertEnv({ key: row.key, env, enabled: input.enabled && !this.protectedEnvs.includes(env) ? 1 : 0, value: JSON.stringify(value), off_value: JSON.stringify(offValue), percentage: 100, rules: '[]', variations: '[]', updated_by: actor, updated_at: now });
       }
       // History records what was stored: a protected environment never starts enabled, whatever was asked.
       const enabledIn = input.enabled ? this.environments.filter((env) => !this.protectedEnvs.includes(env)) : [];
-      this.history.record({ key: row.key, action: 'flag.create', actor, after: { kind: row.kind, description: row.description, tags: JSON.parse(row.tags), enabled: enabledIn.length > 0, enabledIn, value, offValue } }, now);
+      this.history.record({ key: row.key, action: 'flag.create', actor, after: { kind: row.kind, description: row.description, tags: JSON.parse(row.tags), enabled: enabledIn.length > 0, enabledIn, value, offValue, prerequisites } }, now);
       return row;
     });
     this.#changed('flag.create', input.key, null, actor);
@@ -112,8 +131,48 @@ export class FlagService {
   }
 
   /**
+   * Check a prerequisite list for `key`: every flag exists, none is the flag itself, and following
+   * prerequisites from them never leads back to `key` (`PREREQUISITE_CYCLE`).
+   * @param {string} key @param {unknown} raw
+   * @returns {Prerequisite[]}
+   */
+  validatePrerequisites(key, raw) {
+    const list = ValueCheck.prerequisites(raw);
+    const graph = new Map(this.flags.salts().map((f) => [f.key, /** @type {Prerequisite[]} */ (JSON.parse(f.prerequisites)).map((p) => p.flagKey)]));
+    for (const p of list) {
+      if (p.flagKey === key) throw new FlagError('PREREQUISITE_CYCLE', `"${key}" cannot be its own prerequisite`, { path: [key, key] });
+      if (!graph.has(p.flagKey)) throw new FlagError('INVALID_VALUE', `prerequisite flag "${p.flagKey}" does not exist`, { where: 'prerequisites', flagKey: p.flagKey });
+      const path = FlagService.#pathTo(graph, p.flagKey, key);
+      if (path) throw new FlagError('PREREQUISITE_CYCLE', `prerequisite "${p.flagKey}" depends on "${key}" (${[key, ...path].join(' -> ')})`, { path: [key, ...path] });
+    }
+    return list;
+  }
+
+  /**
+   * Depth-first walk along prerequisites from `from`; the path ending in `target`, or null.
+   * @param {Map<string, string[]>} graph @param {string} from @param {string} target @param {Set<string>} [seen]
+   * @returns {string[]|null}
+   */
+  static #pathTo(graph, from, target, seen = new Set()) {
+    if (from === target) return [from];
+    if (seen.has(from)) return null;
+    seen.add(from);
+    for (const next of graph.get(from) ?? []) {
+      const path = FlagService.#pathTo(graph, next, target, seen);
+      if (path) return [from, ...path];
+    }
+    return null;
+  }
+
+  /** Refuse to retire a flag other flags depend on (`FLAG_IN_USE`). @param {string} key @param {string} what */
+  #assertNotInUse(key, what) {
+    const dependents = this.flags.dependents(key);
+    if (dependents.length) throw new FlagError('FLAG_IN_USE', `"${key}" cannot be ${what}: ${dependents.join(', ')} list it as a prerequisite`, { dependents });
+  }
+
+  /**
    * @param {string} key
-   * @param {{ description?: string, tags?: string[], archived?: boolean, reshuffle?: boolean }} patch
+   * @param {{ description?: string, tags?: string[], archived?: boolean, reshuffle?: boolean, prerequisites?: unknown }} patch
    * @param {string} actor
    * @param {number} [now]
    */
@@ -124,9 +183,12 @@ export class FlagService {
     if (patch.tags !== undefined) next.tags = FlagService.#tags(patch.tags);
     if (patch.archived !== undefined) next.archived = patch.archived ? 1 : 0;
     if (patch.reshuffle) next.rollout_salt = randomBytes(8).toString('hex');
+    if (patch.prerequisites !== undefined) next.prerequisites = JSON.stringify(this.validatePrerequisites(key, patch.prerequisites));
+    if (next.archived === 1 && row.archived === 0) this.#assertNotInUse(key, 'archived');
+    const semantic = next.archived !== row.archived || Boolean(patch.reshuffle) || next.prerequisites !== row.prerequisites;
     this.#tx(() => {
       this.flags.updateFlag(next);
-      if (next.archived !== row.archived || patch.reshuffle) {
+      if (semantic) {
         for (const env of this.environments) this.flags.touch(env);
         this.flags.bumpFlagEnvs(key, actor, now);
       }
@@ -143,6 +205,7 @@ export class FlagService {
    */
   remove(key, actor, now = Date.now()) {
     const row = this.get(key);
+    this.#assertNotInUse(key, 'deleted');
     this.#tx(() => {
       this.flags.deleteFlag(key);
       for (const env of this.environments) this.flags.touch(env);
@@ -164,20 +227,21 @@ export class FlagService {
 
   /**
    * Check an environment patch without applying it (for change requests).
-   * @param {string} key @param {{ value?: unknown, offValue?: unknown, rules?: unknown }} patch
+   * @param {string} key @param {{ value?: unknown, offValue?: unknown, rules?: unknown, variations?: unknown }} patch
    */
   validateEnvPatch(key, patch) {
     const flag = this.get(key);
     if (patch.value !== undefined) this.check.value(flag.kind, patch.value, 'value');
     if (patch.offValue !== undefined) this.check.value(flag.kind, patch.offValue, 'offValue');
-    if (patch.rules !== undefined) this.check.rules(flag.kind, patch.rules);
+    if (patch.rules !== undefined) this.check.rules(flag.kind, patch.rules, this.segmentExists);
+    if (patch.variations !== undefined) this.check.variations(flag.kind, patch.variations);
   }
 
   /**
    * Partial update of one environment's state; every given field is validated against the kind.
    * @param {string} key
    * @param {string} env
-   * @param {{ enabled?: boolean, value?: unknown, offValue?: unknown, percentage?: number, rules?: unknown }} patch
+   * @param {{ enabled?: boolean, value?: unknown, offValue?: unknown, percentage?: number, rules?: unknown, variations?: unknown }} patch
    * @param {string} actor
    * @param {number} [now]
    */
@@ -189,7 +253,8 @@ export class FlagService {
     if (patch.value !== undefined) next.value = JSON.stringify(this.check.value(flag.kind, patch.value, 'value'));
     if (patch.offValue !== undefined) next.off_value = JSON.stringify(this.check.value(flag.kind, patch.offValue, 'offValue'));
     if (patch.percentage !== undefined) next.percentage = patch.percentage;
-    if (patch.rules !== undefined) next.rules = JSON.stringify(this.check.rules(flag.kind, patch.rules));
+    if (patch.rules !== undefined) next.rules = JSON.stringify(this.check.rules(flag.kind, patch.rules, this.segmentExists));
+    if (patch.variations !== undefined) next.variations = JSON.stringify(this.check.variations(flag.kind, patch.variations));
     const saved = this.#tx(() => {
       const updated = this.flags.updateEnv(next);
       this.history.record({ key, env, action: 'env.update', actor, before: FlagService.state(row), after: FlagService.state(updated) }, now);
@@ -211,7 +276,7 @@ export class FlagService {
     const src = this.envState(key, from);
     const dst = this.envState(key, to);
     const saved = this.#tx(() => {
-      const copied = this.flags.updateEnv({ ...dst, enabled: src.enabled, value: src.value, off_value: src.off_value, percentage: src.percentage, rules: src.rules, updated_by: actor, updated_at: now });
+      const copied = this.flags.updateEnv({ ...dst, enabled: src.enabled, value: src.value, off_value: src.off_value, percentage: src.percentage, rules: src.rules, variations: src.variations, updated_by: actor, updated_at: now });
       this.history.record({ key, env: to, action: 'env.copy', actor, before: FlagService.state(dst), after: { from, ...FlagService.state(copied) } }, now);
       return copied;
     });
@@ -220,12 +285,14 @@ export class FlagService {
   }
 
   /**
-   * @param {{ q?: string, tag?: string, archived?: boolean, kind?: string }} filter
+   * @param {{ q?: string, tag?: string, archived?: boolean, kind?: string, stale?: boolean }} filter
    * @param {{ limit: number, cursor?: string }} page
+   * @param {number} [now]
    */
-  list(filter, { limit, cursor }) {
+  list(filter, { limit, cursor }, now = Date.now()) {
     if (cursor !== undefined && !FlagService.KEY.test(cursor)) throw new FlagError('INVALID_CURSOR', 'cursor is not valid');
-    const rows = this.flags.list(filter, { limit: limit + 1, after: cursor });
+    const { stale, ...rest } = filter;
+    const rows = this.flags.list({ ...rest, ...(stale ? { stale: { cutoff: this.staleCutoff(now) } } : {}) }, { limit: limit + 1, after: cursor });
     const items = rows.slice(0, limit);
     return { items, nextCursor: rows.length > limit ? /** @type {FlagRow} */ (items.at(-1)).key : null };
   }
@@ -239,15 +306,16 @@ export class FlagService {
     const version = this.flags.version(env);
     const cached = this.cache.get(env);
     if (cached && cached.version === version) return cached;
-    /** @type {Map<string, { salt: string, kind: FlagKind, state: EnvState }>} */
+    /** @type {Map<string, CachedFlag>} */
     const states = new Map();
     const meta = new Map(this.flags.salts().map((s) => [s.key, s]));
     for (const row of this.flags.envsIn(env)) {
       const m = meta.get(row.key);
       if (!m || m.archived) continue;
-      states.set(row.key, { salt: m.rollout_salt, kind: m.kind, state: FlagService.state(row) });
+      states.set(row.key, { salt: m.rollout_salt, kind: m.kind, prerequisites: JSON.parse(m.prerequisites), state: FlagService.state(row) });
     }
-    const entry = { version, states };
+    const segments = new Map((this.segments?.all() ?? []).map((s) => [s.key, /** @type {SegmentRule[]} */ (JSON.parse(s.rules))]));
+    const entry = { version, states, segments };
     this.cache.set(env, entry);
     return entry;
   }
@@ -257,16 +325,50 @@ export class FlagService {
     return this.flags.evaluationsOf(env) + (this.evaluations.get(env) ?? 0);
   }
 
-  /** Move the in-memory evaluation counts into the database (they are lifetime counters). Called on a timer and at shutdown. */
+  /** Move the in-memory evaluation counts and last-evaluated times into the database. Called on a timer and at shutdown. */
   flushEvaluations() {
-    if (this.evaluations.size === 0) return;
+    if (this.evaluations.size === 0 && this.lastEvaluated.size === 0) return;
     const pending = [...this.evaluations];
-    this.db.transaction(() => { for (const [env, n] of pending) this.flags.addEvaluations(env, n); });
+    const seen = [...this.lastEvaluated];
+    this.db.transaction(() => {
+      for (const [env, n] of pending) this.flags.addEvaluations(env, n);
+      for (const [key, at] of seen) if (this.flags.flag(key)) this.flags.markEvaluated(key, at);
+    });
     // Cleared only once the counts are on disk: a failed transaction keeps them for the next flush.
     for (const [env, n] of pending) {
       const left = (this.evaluations.get(env) ?? 0) - n;
       if (left > 0) this.evaluations.set(env, left); else this.evaluations.delete(env);
     }
+    for (const [key, at] of seen) if (this.lastEvaluated.get(key) === at) this.lastEvaluated.delete(key);
+  }
+
+  /** Remember that these flags were just evaluated (flushed with the counts). @param {Iterable<string>} keys @param {number} now */
+  #touchEvaluated(keys, now) {
+    for (const key of keys) this.lastEvaluated.set(key, now);
+  }
+
+  /** Timestamp before which an un-evaluated or fully-on flag counts as stale. @param {number} [now] */
+  staleCutoff(now = Date.now()) {
+    return now - this.staleAfterDays * 86_400_000;
+  }
+
+  /**
+   * Keys of the stale flags: active, older than `STALE_AFTER_DAYS`, and either not evaluated since
+   * then or enabled at 100 % in every environment since before then. Reads the flushed times plus
+   * what is still in memory.
+   * @param {number} [now]
+   * @returns {Set<string>}
+   */
+  staleKeys(now = Date.now()) {
+    const cutoff = this.staleCutoff(now);
+    const stale = new Set(this.flags.staleKeys(cutoff));
+    for (const [key, at] of this.lastEvaluated) if (at >= cutoff && stale.has(key) && !this.#fullyOnSince(key, cutoff)) stale.delete(key);
+    return stale;
+  }
+
+  /** @param {string} key @param {number} cutoff */
+  #fullyOnSince(key, cutoff) {
+    return this.flags.envsOf(key).every((e) => e.enabled === 1 && Number(e.percentage) === 100 && Number(e.updated_at) < cutoff);
   }
 
   /**
@@ -274,27 +376,55 @@ export class FlagService {
    * @param {string} env
    * @param {Context} ctx
    * @param {string[]} [keys]
+   * @param {number} [now]
    * @returns {{ version: number, results: Record<string, Evaluation> }}
    */
-  evaluate(env, ctx, keys) {
-    const { version, states } = this.#states(env);
+  evaluate(env, ctx, keys, now = Date.now()) {
+    const entry = this.#states(env);
     this.evaluations.set(env, (this.evaluations.get(env) ?? 0) + 1);
     /** @type {Record<string, Evaluation>} */
     const results = {};
-    for (const key of keys ?? [...states.keys()]) {
-      const s = states.get(key);
-      results[key] = s ? Evaluator.evaluate(s.state, s.salt, ctx) : { value: null, reason: 'missing' };
-    }
-    return { version, results };
+    const wanted = keys ?? [...entry.states.keys()];
+    for (const key of wanted) results[key] = FlagService.evaluateOne(entry, key, ctx);
+    this.#touchEvaluated(wanted.filter((k) => entry.states.has(k)), now);
+    return { version: entry.version, results };
   }
 
   /**
-   * Full rule set of an environment for client-side evaluation.
-   * @param {string} env
+   * One flag against a cached environment: every prerequisite must evaluate on (reasons `rule`,
+   * `default`, `rollout`, `variation`) and, when the prerequisite names a variation, to that
+   * variation; otherwise the flag serves `offValue` with reason `prerequisite`. Cycles are refused
+   * on write, `seen` only guards against a corrupted store.
+   * @param {EnvCache} entry @param {string} key @param {Context} ctx @param {Set<string>} [seen]
+   * @returns {Evaluation}
    */
-  snapshot(env) {
-    const { version, states } = this.#states(env);
-    return { env, version, flags: Object.fromEntries([...states].map(([key, s]) => [key, { kind: s.kind, salt: s.salt, ...s.state }])) };
+  static evaluateOne(entry, key, ctx, seen = new Set()) {
+    const s = entry.states.get(key);
+    if (!s || seen.has(key)) return { value: null, reason: 'missing' };
+    seen.add(key);
+    for (const p of s.prerequisites) {
+      const r = FlagService.evaluateOne(entry, p.flagKey, ctx, seen);
+      if (!FlagService.ON.has(r.reason) || (p.variation !== undefined && r.variation !== p.variation)) return { value: s.state.offValue, reason: 'prerequisite', prerequisite: p.flagKey };
+    }
+    return Evaluator.evaluate(s.state, s.salt, ctx, entry.segments);
+  }
+
+  /** Reasons that mean "the flag is on for this context" when it is a prerequisite. */
+  static ON = new Set(['rule', 'default', 'rollout', 'variation']);
+
+  /**
+   * Full rule set of an environment for client-side evaluation (segments included).
+   * @param {string} env
+   * @param {number} [now]
+   */
+  snapshot(env, now = Date.now()) {
+    const { version, states, segments } = this.#states(env);
+    this.#touchEvaluated(states.keys(), now);
+    return {
+      env, version,
+      flags: Object.fromEntries([...states].map(([key, s]) => [key, { kind: s.kind, salt: s.salt, prerequisites: s.prerequisites, ...s.state }])),
+      segments: Object.fromEntries([...segments].map(([key, rules]) => [key, { rules }])),
+    };
   }
 
   /**
@@ -302,7 +432,12 @@ export class FlagService {
    * @returns {EnvState}
    */
   static state(row) {
-    return { enabled: row.enabled === 1, value: JSON.parse(row.value), offValue: JSON.parse(row.off_value), percentage: Number(row.percentage), rules: JSON.parse(row.rules) };
+    return { enabled: row.enabled === 1, value: JSON.parse(row.value), offValue: JSON.parse(row.off_value), percentage: Number(row.percentage), rules: JSON.parse(row.rules), variations: JSON.parse(row.variations ?? '[]') };
+  }
+
+  /** Prerequisites of a flag row. @param {FlagRow} r @returns {Prerequisite[]} */
+  static prerequisitesOf(r) {
+    return JSON.parse(r.prerequisites ?? '[]');
   }
 
   /**
@@ -315,7 +450,7 @@ export class FlagService {
 
   /** @param {FlagRow} r */
   static #meta(r) {
-    return { description: r.description, tags: JSON.parse(r.tags), archived: r.archived === 1 };
+    return { description: r.description, tags: JSON.parse(r.tags), archived: r.archived === 1, prerequisites: FlagService.prerequisitesOf(r) };
   }
 
   /** @param {string[]|undefined} tags */

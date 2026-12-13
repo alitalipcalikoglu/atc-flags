@@ -22,7 +22,7 @@ cache-control: private, max-age=0, must-revalidate
 fcurl $FLAGS/v1/snapshot/prod -H 'If-None-Match: "prod-9"' -o /dev/null -w '%{http_code}\n'   # 304 until something changes
 ```
 
-Archived flags are not in the snapshot. The `salt` is what makes local buckets equal the server's.
+Archived flags are not in the snapshot. The `salt` is what makes local buckets equal the server's. Every flag also carries `prerequisites` and `variations`, and the snapshot carries `segments` (`{ "<key>": { rules } }`), so the client below resolves segment rules, splits variations (`SHA-256(salt:v:id) mod 10000` against cumulative `weight * 100`) and follows prerequisites exactly as the server does.
 
 ## A small client
 
@@ -42,22 +42,59 @@ export class LocalFlags {
     const res = await fetch(`${this.url}/v1/snapshot/${this.env}`, { headers: { authorization: `Bearer ${this.apiKey}`, ...(this.etag ? { 'if-none-match': this.etag } : {}) }, signal: AbortSignal.timeout(5_000) });
     if (res.status === 304) return false;
     if (!res.ok) throw new Error(`snapshot responded ${res.status}`);
-    this.flags = (await res.json()).flags;
+    const snap = await res.json();
+    this.flags = snap.flags;
+    this.segments = snap.segments ?? {};
     this.etag = res.headers.get('etag') ?? '';
     return true;
   }
 
   /** @param {string} key @param {{ userId?: string, email?: string, attrs?: Record<string, string> }} ctx */
-  evaluate(key, ctx = {}) {
+  evaluate(key, ctx = {}, seen = new Set()) {
+    const f = this.flags[key];
+    if (!f || seen.has(key)) return undefined;
+    seen.add(key);
+    // Prerequisites first: each must be on for this context (and on the named variation when given).
+    for (const p of f.prerequisites ?? []) {
+      const r = this.detail(p.flagKey, ctx, seen);
+      if (!r || !r.on || (p.variation !== undefined && r.variation !== p.variation)) return f.offValue;
+    }
+    return this.detail(key, ctx, new Set(seen)).value;
+  }
+
+  /** The decision with its side (`on`) and variation, mirroring the server's reasons. @param {string} key @param {any} ctx @param {Set<string>} seen */
+  detail(key, ctx, seen) {
     const f = this.flags[key];
     if (!f) return undefined;
-    if (!f.enabled) return f.offValue;
-    for (const r of f.rules) if (LocalFlags.matches(r.match, ctx)) return r.value;
-    if (f.percentage >= 100) return f.value;
+    for (const p of f.prerequisites ?? []) {
+      if (seen.has(p.flagKey)) return { value: f.offValue, on: false };
+      const r = this.detail(p.flagKey, ctx, new Set([...seen, p.flagKey]));
+      if (!r || !r.on || (p.variation !== undefined && r.variation !== p.variation)) return { value: f.offValue, on: false };
+    }
+    if (!f.enabled) return { value: f.offValue, on: false };
+    for (const r of f.rules) if (this.ruleFits(r, ctx)) return { value: r.value, on: true };
     const id = ctx.userId ?? ctx.email?.toLowerCase();
-    if (!id || f.percentage <= 0) return f.offValue;
-    const bucket = createHash('sha256').update(f.salt).update(':').update(id).digest().readUInt32BE(0) % 10_000;
-    return bucket < f.percentage * 100 ? f.value : f.offValue;
+    if (f.percentage < 100) {
+      if (!id || f.percentage <= 0) return { value: f.offValue, on: false };
+      const bucket = createHash('sha256').update(f.salt).update(':').update(id).digest().readUInt32BE(0) % 10_000;
+      if (bucket >= f.percentage * 100) return { value: f.offValue, on: false };
+    }
+    // Inside the rollout: a multivariate flag splits identified contexts by weight with its own bucket.
+    if (f.variations?.length && id) {
+      const b = createHash('sha256').update(f.salt).update(':v:').update(id).digest().readUInt32BE(0) % 10_000;
+      let edge = 0;
+      for (const v of f.variations) { edge += v.weight * 100; if (b < edge) return { value: v.value, on: true, variation: v.key }; }
+      const last = f.variations.at(-1);
+      return { value: last.value, on: true, variation: last.key };
+    }
+    return { value: f.value, on: true };
+  }
+
+  /** A rule fits when its segment (if named) contains the context and its match (if present) fits. @param {any} r @param {any} ctx */
+  ruleFits(r, ctx) {
+    if (r.segment !== undefined && !(this.segments[r.segment]?.rules ?? []).some((/** @type {any} */ s) => LocalFlags.matches(s.match, ctx))) return false;
+    if (r.match !== undefined && !LocalFlags.matches(r.match, ctx)) return false;
+    return r.segment !== undefined || r.match !== undefined;
   }
 
   /** @param {any} m @param {any} ctx */

@@ -39,7 +39,10 @@ npm run typecheck
 - **A flag** has a `key` (`checkout.new`), a `kind` (`boolean`, `string`, `number`, `json`), description, tags, and an `archived` bit. Creating a flag creates a **disabled** state in every environment.
 - **A state** (per environment): `enabled`, `value`, `offValue`, `percentage` (0–100), `rules`. Served value: disabled → `offValue`; first matching rule → its value; inside the rollout → `value`; otherwise `offValue`.
 - **Rollout buckets** are `SHA-256(flagSalt:userId) mod 10000`: stable per user, raising the percentage never removes anyone, `reshuffle` draws new buckets.
-- **Rules** match `userIds`, `emails` (case-insensitive) and `attrs` (every listed attribute must match), in order.
+- **Rules** match `userIds`, `emails` (case-insensitive) and `attrs` (every listed attribute must match), in order; a rule may name a **segment** (`segment: beta-testers`), a shared audience defined once by match-only rules (`/v1/segments`), instead of or next to its own match.
+- **Variations** (`variations: [{ key, value, weight }]` per environment, weights sum to 100, not for boolean flags) make a flag multivariate: identified contexts inside the rollout are split by weight with a second stable bucket (`SHA-256(flagSalt:v:userId)`), so raising the percentage never changes anyone's variation; evaluation returns `reason: "variation"` and the `variation` key.
+- **Prerequisites** (`prerequisites: [{ flagKey, variation? }]`, flag-level) make a flag depend on others in the same environment: when any prerequisite is off for the context (or not on the named variation) the flag serves `offValue` with `reason: "prerequisite"`. Cycles are refused on write (`400 PREREQUISITE_CYCLE`); a flag others depend on cannot be archived or deleted (`409 FLAG_IN_USE`).
+- **Stale flags** (`stale: true`, `GET /v1/flags?stale=true`, metric `flags_stale_total`): active flags older than `STALE_AFTER_DAYS` (default 30) that nobody evaluated (evaluate or snapshot, any environment) since then, or that have been enabled at 100 % in every environment since before then: candidates for removal.
 - **Versions**: each state has a version; each environment has a counter bumped by any change, exposed as the snapshot `ETag` and the `X-Flags-Version` header.
 - **Keys** are `id:secret[:role[:envs]]`: roles `read` / `write` / `readwrite` (default) / `admin` (the platform scheme; `admin` does everything `readwrite` does); an environment scope hides and protects every other environment. A key without the role gets `403 FORBIDDEN` before the body is validated.
 - **History** records every write with actor, before and after.
@@ -48,7 +51,7 @@ npm run typecheck
 
 **Purpose:** feature flag evaluation with targeting and percentage rollout.
 
-**Responsibilities:** flag/environment CRUD; deterministic salted-bucket evaluation; environment snapshot with ETag; change history.
+**Responsibilities:** flag/environment CRUD; segments; deterministic salted-bucket evaluation with variations and prerequisites; environment snapshot with ETag; reviewed changes; change history; stale-flag detection.
 
 **Non-responsibilities:** not an experimentation/analytics platform — no exposure logging or statistical analysis, just the evaluation decision. Not a general settings/config store, only boolean/variant flags.
 
@@ -61,20 +64,22 @@ Errors are JSON: `{ "error": { "code", "message", "details?" } }`.
 | GET | `/health`, `/ready`, `/v1/info` | none | Liveness; readiness (database, cached 10 s); service identity (version, API version, capabilities, schema version, service-core version). |
 | GET | `/v1/environments` | read | Visible environments with their version counters. |
 | POST | `/v1/flags` | write | `{ key, kind, description?, tags?, value?, offValue?, enabled? }` → `201 { flag }` with every environment. |
-| GET | `/v1/flags` | read | Sorted by key; `q`, `tag`, `kind`, `archived`, `limit` ≤ 200, `cursor`. |
-| GET / PATCH / DELETE | `/v1/flags/:key` | read / write / write | Read; `{ description?, tags?, archived?, reshuffle? }`; delete (not for scoped keys). |
+| GET | `/v1/flags` | read | Sorted by key; `q`, `tag`, `kind`, `archived`, `stale=true`, `limit` ≤ 200, `cursor`. |
+| GET / PATCH / DELETE | `/v1/flags/:key` | read / write / write | Read; `{ description?, tags?, archived?, reshuffle?, prerequisites? }`; delete (not for scoped keys; `409 FLAG_IN_USE` while another flag depends on it). |
+| POST / GET | `/v1/segments` | write / read | `{ key, description?, rules? }` → `201 { segment }` (unscoped keys only); list (`q`, `limit`, `cursor`) with `usedBy`. |
+| GET / PATCH / DELETE | `/v1/segments/:key` | read / write / write | Read; `{ description?, rules? }`; delete (`409 SEGMENT_IN_USE` while a flag rule references it). |
 | GET | `/v1/flags/:key/history`, `/v1/history` | read | Changes, newest first (`limit`, `before`). |
-| GET / PATCH | `/v1/flags/:key/envs/:env` | read / write | One environment's state; `{ enabled?, value?, offValue?, percentage?, rules? }`. |
+| GET / PATCH | `/v1/flags/:key/envs/:env` | read / write | One environment's state; `{ enabled?, value?, offValue?, percentage?, rules?, variations? }`. |
 | POST | `/v1/flags/:key/envs/:env/copy` | write | `{ to }`: copy the state to another environment. |
-| GET | `/v1/changes` | read | Change requests of protected environments (`status`, `key`) |
-| POST | `/v1/changes/:id/approve`, `/v1/changes/:id/reject` | write | Apply as a second person; turn down or withdraw (`{ note? }`) |
+| GET | `/v1/changes` | read | Change requests of protected environments (`status` incl. `expired`, `key`); also `approvalTtlHours`, `approverRole` |
+| POST | `/v1/changes/:id/approve`, `/v1/changes/:id/reject` | `APPROVER_ROLE` / write | Apply as a second person with the approver role; turn down or withdraw (`{ note? }`) |
 | GET | `/v1/evaluate` | read | `env`, `userId`, `email`, `attrs.<name>`, `keys` (comma list), `details` → `{ env, version, flags }`. |
 | POST | `/v1/evaluate` | read | `{ env, context?, keys?, details? }`, same result. |
 | GET | `/v1/snapshot/:env` | read | Full rule set with `ETag` for local evaluation; `304` on `If-None-Match`. |
-| GET | `/v1/stats` | read | Flag counts, per environment: version, enabled count, evaluations over the lifetime of the database. |
+| GET | `/v1/stats` | read | Flag counts (incl. stale), segments, pending changes, per environment: version, enabled count, evaluations over the lifetime of the database. |
 | GET | `/metrics` | read | Prometheus text. |
 
-Error codes: `VALIDATION_FAILED`, `INVALID_VALUE`, `INVALID_RULE`, `INVALID_CURSOR`, `ACTOR_REQUIRED` (400); `UNAUTHORIZED` (401); `FORBIDDEN`, `ACTOR_SIGNATURE_INVALID`, `SELF_APPROVAL` (403); `FLAG_NOT_FOUND`, `UNKNOWN_ENV`, `CHANGE_NOT_FOUND`, `NOT_FOUND` (404); `FLAG_EXISTS`, `CHANGE_STALE`, `CHANGE_CLOSED`, `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS` (409); `VALUE_TOO_LARGE` (413); `RATE_LIMITED` (429). Full contract: [openapi.yaml](openapi.yaml).
+Error codes: `VALIDATION_FAILED`, `INVALID_VALUE`, `INVALID_RULE`, `INVALID_CURSOR`, `ACTOR_REQUIRED`, `PREREQUISITE_CYCLE` (400); `UNAUTHORIZED` (401); `FORBIDDEN`, `ACTOR_SIGNATURE_INVALID`, `SELF_APPROVAL`, `APPROVER_ROLE_REQUIRED` (403); `FLAG_NOT_FOUND`, `UNKNOWN_ENV`, `CHANGE_NOT_FOUND`, `SEGMENT_NOT_FOUND`, `NOT_FOUND` (404); `FLAG_EXISTS`, `FLAG_IN_USE`, `SEGMENT_EXISTS`, `SEGMENT_IN_USE`, `CHANGE_STALE`, `CHANGE_CLOSED`, `CHANGE_EXPIRED`, `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS` (409); `VALUE_TOO_LARGE` (413); `RATE_LIMITED` (429). Full contract: [openapi.yaml](openapi.yaml).
 
 ### From a backend
 
@@ -92,8 +97,8 @@ Cache answers and fall back to safe defaults when the service is unreachable; a 
 
 ## Conventions
 
-- Lists answer `{ items, nextCursor }`; pass `nextCursor` back as `cursor`. History rows carry `seq` (log position), change requests `chg_<time><random>` ids (the platform's one id format); flag keys are natural keys.
-- Flag creation, environment copy and change approval/rejection honour `Idempotency-Key`: a repeat with the same key (per API key and caller — the console's `X-Actor` counts — for 24 h) replays the first 2xx answer with `Idempotent-Replayed: true`; another body is `409 IDEMPOTENCY_MISMATCH`.
+- Lists answer `{ items, nextCursor }`; pass `nextCursor` back as `cursor`. History rows carry `seq` (log position), change requests `chg_<time><random>` ids (the platform's one id format); flag and segment keys are natural keys (segment history rows are keyed `segment:<key>`).
+- Flag and segment creation, environment copy and change approval/rejection honour `Idempotency-Key`: a repeat with the same key (per API key and caller — the console's `X-Actor` counts — for 24 h) replays the first 2xx answer with `Idempotent-Replayed: true`; another body is `409 IDEMPOTENCY_MISMATCH`.
 
 ## Examples
 
@@ -103,12 +108,15 @@ Scenario walkthroughs for every feature live in [examples/](examples/README.md).
 
 All settings come from environment variables and are validated at startup. See [.env.example](.env.example). Required: `FLAGS_API_KEYS`.
 
+Approvals: `APPROVAL_TTL_HOURS` (default `72`) is how long a pending change request waits for a decision before it expires (status `expired`, swept every minute and checked at decision time); `APPROVER_ROLE` (default `admin`, one of `read`, `write`, `readwrite`, `admin`) is the role a key, and a console-signed person, needs to approve. `STALE_AFTER_DAYS` (default `30`) is the window after which an un-evaluated or fully-on flag is reported stale.
+
 Shutdown budget: `AUDIT_DRAIN_MS` (default `5000`; `30s` and the other duration forms are accepted) is how long the audit backlog may keep being delivered after SIGTERM. The force-exit budget is `WEBHOOK_OUT_TIMEOUT_MS` (5 000 when events are off) + `AUDIT_DRAIN_MS` + 5 000 = 15 000 ms by default; PM2's `kill_timeout` in `ecosystem.config.cjs` is 20 000 ms and must stay above it. See [docs/READINESS.md](docs/READINESS.md).
 
 ## Security notes
 
 - API keys compared in constant time; per-key rate limit; read/write roles; environment scoping enforced on every endpoint that names an environment, including what a flag object reveals.
-- Two-person rule: in `PROTECTED_ENVS` (e.g. `prod`) a state change or a copy onto it is stored as a request (`202`); a different actor approves it, and a request whose environment (or, for a copy, source environment) changed meanwhile is closed as stale; a copy applies the source as snapshotted at request time. Actors are API key ids, or `<key>/<person>` for keys in `ACTOR_KEYS`, which must send `X-Actor` on every write (`400 ACTOR_REQUIRED` without it; the console always does) together with `X-Actor-Signature` (`t=<ms>,v1=<hex>`, HMAC-SHA256 of `actor\nkeyId\ntimestamp` under the shared `ACTOR_SIGNING_KEY`, good for five minutes; `403 ACTOR_SIGNATURE_INVALID` otherwise), so the console key alone cannot name anyone; the same person through two such keys is still one person. Approval applies the change and records the decision in one transaction; a stale request is closed with a history row. A new flag never starts enabled in a protected environment, and archiving, reshuffling or deleting a flag (which touch every environment) are reviewed the same way (`202`, kind `flag`) and make pending requests of that flag stale; a body that mixes them with `description`/`tags` is refused (`400`), only descriptions and tags change at once. Deleting a flag closes its pending requests. Decided requests are purged after `HISTORY_RETENTION_DAYS`.
+- Two-person rule: in `PROTECTED_ENVS` (e.g. `prod`) a state change or a copy onto it is stored as a request (`202`); a different actor with `APPROVER_ROLE` approves it (`403 APPROVER_ROLE_REQUIRED` below that role), and a request whose environment (or, for a copy, source environment) changed meanwhile is closed as stale; a copy applies the source as snapshotted at request time. Actors are API key ids, or `<key>/<person>` for keys in `ACTOR_KEYS`, which must send `X-Actor` on every write (`400 ACTOR_REQUIRED` without it; the console always does) together with `X-Actor-Signature` (`t=<ms>[,r=<role>],v1=<hex>`, HMAC-SHA256 of `actor\nkeyId\ntimestamp[\nrole]` under the shared `ACTOR_SIGNING_KEY`, good for five minutes; `403 ACTOR_SIGNATURE_INVALID` otherwise), so the console key alone cannot name anyone; the same person through two such keys is still one person. When the signature carries the person's role, approving needs that role to satisfy `APPROVER_ROLE` too: a console viewer cannot approve through the console's admin key. Approval applies the change and records the decision in one transaction; a stale request is closed with a history row; a request nobody decides within `APPROVAL_TTL_HOURS` expires (`expired`, `409 CHANGE_EXPIRED` on a late decision). A new flag never starts enabled in a protected environment, and archiving, reshuffling, changing the prerequisites of or deleting a flag (which touch every environment) are reviewed the same way (`202`, kind `flag`) and make pending requests of that flag stale; a body that mixes them with `description`/`tags` is refused (`400`), only descriptions and tags change at once. Deleting a flag closes its pending requests. Decided requests are purged after `HISTORY_RETENTION_DAYS`.
+- Segments are shared by every environment and are **not** reviewed under `PROTECTED_ENVS`: editing a segment that a protected environment's rule references changes who that rule matches at once. Treat segment writes like flag-level writes (unscoped `write` keys only; every write is in history and the audit log) and keep the referencing rule itself the reviewed part.
 - Values are validated against the flag's kind and capped at `MAX_VALUE_BYTES`; rule lists are bounded; unknown fields rejected; bodies capped at `BODY_LIMIT`.
 - No secrets belong here: every read key can see every value in its environments. Settings are configuration, not credentials.
 - Every write is attributed to the key that made it and kept in history.
@@ -124,12 +132,14 @@ Class-based; dependencies are injected through constructors, `src/application.js
 | `Application` | `src/application.js` | Wiring, startup, graceful shutdown |
 | `Config` | `src/config.js` | Validated environment, key roles and scopes |
 | `Database` | `src/db.js` | SQLite connection, migrations, transactions |
-| `FlagStore`, `HistoryStore` | `src/store/` | Flags, states, environment versions, change log |
-| `FlagService` | `src/domain/flag-service.js` | Lifecycle, states, evaluation with a version-keyed cache, snapshots |
-| `Evaluator` | `src/domain/evaluator.js` | Decision order and rollout buckets |
-| `ValueCheck`, `FlagError` | `src/domain/` | Kind and rule validation, errors |
+| `FlagStore`, `SegmentStore`, `HistoryStore` | `src/store/` | Flags, states, environment versions, stale tracking, segments, change log |
+| `FlagService` | `src/domain/flag-service.js` | Lifecycle, states, prerequisites, evaluation with a version-keyed cache, snapshots, stale keys |
+| `SegmentService` | `src/domain/segment-service.js` | Segment lifecycle, reference checks |
+| `ChangeRequests`, `ActorToken` | `src/domain/` | Two-person rule, approval expiry, signed actor (and role) tokens |
+| `Evaluator` | `src/domain/evaluator.js` | Decision order, rollout and variation buckets, segment matching |
+| `ValueCheck`, `FlagError` | `src/domain/` | Kind, rule, segment, variation and prerequisite validation, errors |
 | `FlagsApi`, `ApiKeyAuth`, `Schemas`, `Views` | `src/http/` | Fastify routes, roles and scopes, shapes |
-| `Maintenance` | `src/maintenance.js` | Hourly history and decided-change retention |
+| `Maintenance` | `src/maintenance.js` | Hourly history and decided-change retention, approval expiry sweep every minute |
 
 ## Out of scope by design
 
@@ -141,7 +151,7 @@ Class-based; dependencies are injected through constructors, `src/application.js
 
 ## Events
 
-With `WEBHOOK_OUT_URL` set, every flag or environment change publishes `flag.changed` (key, env, action, actor; never values). Best effort; see [examples/events.md](examples/events.md).
+With `WEBHOOK_OUT_URL` set, every flag or environment change publishes `flag.changed` (key, env, action, actor; never values) and every segment change `segment.changed`. Best effort; see [examples/events.md](examples/events.md).
 
 ## Audit events
 
