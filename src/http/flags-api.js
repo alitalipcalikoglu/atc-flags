@@ -4,6 +4,8 @@ import Fastify from 'fastify';
 import { AuditClient } from '@atc-web/atc-service-core/audit';
 import { createErrorHandler, registerInfo, registerOpenApi, registerProbes, registerRequestContext, requestOptions } from '@atc-web/atc-service-core/fastify';
 import { Idempotency } from '@atc-web/atc-service-core/idempotency';
+import { Cursor, Page } from '@atc-web/atc-service-core/pagination';
+import { Ids } from '@atc-web/atc-service-core/ids';
 import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { ActorToken } from '../domain/actor-token.js';
 import { FlagError } from '../domain/errors.js';
@@ -222,9 +224,10 @@ export class FlagsApi {
     api.get('/changes', { ...read, schema: { querystring: Schemas.changesQuery } }, async (request) => {
       const q = /** @type {{ status?: any, key?: string, limit?: string, cursor?: string }} */ (request.query);
       const limit = q.limit ? Number(q.limit) : 50;
-      const rows = this.changes.list({ status: q.status, key: q.key, envs: request.apiKey.envs ?? null, limit: limit + 1, before: q.cursor });
-      const items = rows.slice(0, limit);
-      return { items: items.map(changeView), nextCursor: rows.length > limit ? items.at(-1)?.id ?? null : null, protectedEnvs: this.config.protectedEnvs, approvalTtlHours: this.config.approvalTtlHours, approverRole: this.config.approverRole };
+      const before = q.cursor ? Cursor.decode(q.cursor, FlagsApi.#isChangeCursor).id : undefined;
+      const rows = this.changes.list({ status: q.status, key: q.key, envs: request.apiKey.envs ?? null, limit: limit + 1, before });
+      const { items, nextCursor } = Page.of(rows, limit, (last) => ({ id: last.id }));
+      return { items: items.map(changeView), nextCursor, protectedEnvs: this.config.protectedEnvs, approvalTtlHours: this.config.approvalTtlHours, approverRole: this.config.approverRole };
     });
     const change = (/** @type {FastifyRequest} */ r) => {
       const c = this.changes.get(/** @type {{ id: string }} */ (r.params).id);
@@ -343,9 +346,30 @@ export class FlagsApi {
    */
   #history(key, q) {
     const limit = q.limit ? Number(q.limit) : 50;
-    const rows = this.history.list(key, { limit: limit + 1, beforeId: q.cursor ? Number(q.cursor) : undefined });
-    const items = rows.slice(0, limit);
-    return { items: items.map(Views.history), nextCursor: rows.length > limit ? String(items.at(-1)?.id) : null };
+    const beforeId = q.cursor ? Cursor.decode(q.cursor, FlagsApi.#isHistoryCursor).seq : undefined;
+    const rows = this.history.list(key, { limit: limit + 1, beforeId });
+    const { items, nextCursor } = Page.of(rows, limit, (last) => ({ seq: last.id }));
+    return { items: items.map(Views.history), nextCursor };
+  }
+
+  static #CHANGE_ID = new RegExp(Ids.pattern('chg'));
+
+  /**
+   * Shape of the change list's opaque cursor: `{ id }` of the last change on the page.
+   * @param {Record<string, unknown>} p
+   * @returns {p is { id: string }}
+   */
+  static #isChangeCursor(p) {
+    return typeof p.id === 'string' && FlagsApi.#CHANGE_ID.test(p.id);
+  }
+
+  /**
+   * Shape of the history lists' opaque cursor: `{ seq }` of the last row on the page.
+   * @param {Record<string, unknown>} p
+   * @returns {p is { seq: number }}
+   */
+  static #isHistoryCursor(p) {
+    return Number.isSafeInteger(p.seq) && /** @type {number} */ (p.seq) > 0;
   }
 
   /** @param {FastifyInstance} ops */

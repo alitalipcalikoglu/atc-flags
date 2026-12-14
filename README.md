@@ -97,7 +97,7 @@ Cache answers and fall back to safe defaults when the service is unreachable; a 
 
 ## Conventions
 
-- Lists answer `{ items, nextCursor }`; pass `nextCursor` back as `cursor`. History rows carry `seq` (log position), change requests `chg_<time><random>` ids (the platform's one id format); flag and segment keys are natural keys (segment history rows are keyed `segment:<key>`).
+- Lists answer `{ items, nextCursor }`; pass `nextCursor` back as `cursor`. Cursors are opaque; one the list did not issue is `400 INVALID_CURSOR`. History rows carry `seq` (log position), change requests `chg_<time><random>` ids (the platform's one id format); flag and segment keys are natural keys (segment history rows are keyed `segment:<key>`).
 - Flag and segment creation, environment copy and change approval/rejection honour `Idempotency-Key`: a repeat with the same key (per API key and caller — the console's `X-Actor` counts — for 24 h) replays the first 2xx answer with `Idempotent-Replayed: true`; another body is `409 IDEMPOTENCY_MISMATCH`.
 
 ## Examples

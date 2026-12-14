@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { Cursor, Page } from '@atc-web/atc-service-core/pagination';
 import { FlagError } from './errors.js';
 import { Evaluator } from './evaluator.js';
 import { ValueCheck } from './value-check.js';
@@ -290,11 +291,19 @@ export class FlagService {
    * @param {number} [now]
    */
   list(filter, { limit, cursor }, now = Date.now()) {
-    if (cursor !== undefined && !FlagService.KEY.test(cursor)) throw new FlagError('INVALID_CURSOR', 'cursor is not valid');
+    const after = cursor === undefined ? undefined : Cursor.decode(cursor, FlagService.isKeyCursor).key;
     const { stale, ...rest } = filter;
-    const rows = this.flags.list({ ...rest, ...(stale ? { stale: { cutoff: this.staleCutoff(now) } } : {}) }, { limit: limit + 1, after: cursor });
-    const items = rows.slice(0, limit);
-    return { items, nextCursor: rows.length > limit ? /** @type {FlagRow} */ (items.at(-1)).key : null };
+    const rows = this.flags.list({ ...rest, ...(stale ? { stale: { cutoff: this.staleCutoff(now) } } : {}) }, { limit: limit + 1, after });
+    return Page.of(rows, limit, (last) => ({ key: last.key }));
+  }
+
+  /**
+   * Shape of the opaque cursor of the key-ordered lists (flags, segments): `{ key }`.
+   * @param {Record<string, unknown>} p
+   * @returns {p is { key: string }}
+   */
+  static isKeyCursor(p) {
+    return typeof p.key === 'string' && p.key.length <= 128 && FlagService.KEY.test(p.key);
   }
 
   /**

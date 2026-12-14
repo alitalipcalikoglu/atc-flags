@@ -15,11 +15,11 @@ fcurl "$FLAGS/v1/flags/checkout.new/history?limit=3"
     { "seq": 38, "key": "checkout.new", "env": "prod", "action": "env.copy", "actor": "atc-console", "before": { "…": "…" }, "after": { "from": "staging", "…": "…" }, "at": "…" },
     { "seq": 12, "key": "checkout.new", "env": null, "action": "flag.create", "actor": "deployer", "before": null, "after": { "kind": "boolean", "…": "…" }, "at": "…" }
   ],
-  "nextCursor": "12"
+  "nextCursor": "eyJzZXEiOjEyfQ"
 }
 ```
 
-Actions: `flag.create`, `flag.update` (description, tags, archived, reshuffle), `flag.delete`, `env.update`, `env.copy`. Paging with `cursor=<nextCursor>`.
+Actions: `flag.create`, `flag.update` (description, tags, archived, reshuffle), `flag.delete`, `env.update`, `env.copy`. Paging with `cursor=<nextCursor>`; the cursor is opaque, and one this list did not issue is `400 INVALID_CURSOR`.
 
 Across all flags, newest first:
 

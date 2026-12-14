@@ -1,3 +1,4 @@
+import { Cursor, Page } from '@atc-web/atc-service-core/pagination';
 import { FlagError } from './errors.js';
 import { FlagService } from './flag-service.js';
 
@@ -117,10 +118,9 @@ export class SegmentService {
    * @param {{ limit: number, cursor?: string }} page
    */
   list(filter, { limit, cursor }) {
-    if (cursor !== undefined && !FlagService.KEY.test(cursor)) throw new FlagError('INVALID_CURSOR', 'cursor is not valid');
-    const rows = this.segments.list(filter, { limit: limit + 1, after: cursor });
-    const items = rows.slice(0, limit);
-    return { items, nextCursor: rows.length > limit ? /** @type {SegmentRow} */ (items.at(-1)).key : null };
+    const after = cursor === undefined ? undefined : Cursor.decode(cursor, FlagService.isKeyCursor).key;
+    const rows = this.segments.list(filter, { limit: limit + 1, after });
+    return Page.of(rows, limit, (last) => ({ key: last.key }));
   }
 
   /** Flags whose rules reference the segment, in any environment. @param {string} key */

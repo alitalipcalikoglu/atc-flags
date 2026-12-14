@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { Cursor } from '@atc-web/atc-service-core/pagination';
 import { Maintenance } from '../src/maintenance.js';
 import { ACTOR_SIGNING_KEY, OPS_KEY, RW_KEY, actorHeaders, bearer, buildApp, testService } from './helpers.js';
 
@@ -82,7 +83,7 @@ test('stale flags: not evaluated or fully on for STALE_AFTER_DAYS; list filter, 
   assert.equal(Number(/** @type {any} */ (db.prepare('SELECT last_at FROM flag_evals WHERE key = ?').get('old.used')).last_at), now - DAY);
   assert.deepEqual([...service.staleKeys(now)], ['old.fully-on', 'old.unused']);
   assert.deepEqual(service.list({ stale: true }, { limit: 10 }, now).items.map((f) => f.key), ['old.fully-on', 'old.unused']);
-  assert.deepEqual(service.list({ stale: true, archived: false }, { limit: 1 }, now).nextCursor, 'old.fully-on');
+  assert.deepEqual(service.list({ stale: true, archived: false }, { limit: 1 }, now).nextCursor, Cursor.encode({ key: 'old.fully-on' }));
   // a snapshot counts as an evaluation of every flag in the environment
   service.snapshot('dev', now);
   service.flushEvaluations();

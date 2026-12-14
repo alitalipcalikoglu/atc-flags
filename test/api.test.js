@@ -83,6 +83,8 @@ test('API: flag lifecycle, environment state, copy, history', async (t) => {
   res = await app.inject({ url: '/v1/history?limit=2', headers: bearer(READ_KEY) });
   assert.equal(json(res).items.length, 2);
   assert.ok(json(res).nextCursor);
+  const older = await app.inject({ url: `/v1/history?limit=2&cursor=${json(res).nextCursor}`, headers: bearer(READ_KEY) });
+  assert.ok(json(older).items.every((/** @type {any} */ h) => h.seq < json(res).items[1].seq), 'the next history page is older');
   assert.equal((await app.inject({ method: 'DELETE', url: '/v1/flags/checkout.new', headers: bearer(PROD_KEY) })).statusCode, 403, 'scoped keys cannot delete');
   assert.equal((await app.inject({ method: 'DELETE', url: '/v1/flags/checkout.new', headers: bearer(RW_KEY) })).statusCode, 204);
   assert.equal((await app.inject({ url: '/v1/flags/checkout.new', headers: bearer(READ_KEY) })).statusCode, 404);
@@ -137,9 +139,25 @@ test('API: list filters, cursor, validation, rate limit', async (t) => {
   for (const k of ['a.one', 'b.two', 'c.three']) await app.inject({ method: 'POST', url: '/v1/flags', headers: bearer(RW_KEY), payload: { key: k, kind: 'boolean', tags: k === 'b.two' ? ['x'] : [] } });
   let res = await app.inject({ url: '/v1/flags?limit=2', headers: bearer(READ_KEY) });
   assert.deepEqual(json(res).items.map((/** @type {any} */ f) => f.key), ['a.one', 'b.two']);
-  assert.equal(json(res).nextCursor, 'b.two');
-  res = await app.inject({ url: '/v1/flags?limit=2&cursor=b.two', headers: bearer(READ_KEY) });
+  const next = json(res).nextCursor;
+  assert.equal(typeof next, 'string');
+  res = await app.inject({ url: `/v1/flags?limit=2&cursor=${next}`, headers: bearer(READ_KEY) });
   assert.deepEqual(json(res).items.map((/** @type {any} */ f) => f.key), ['c.three']);
+  // Regression: every list cursor is the core opaque cursor; garbage, wrong-shape and the old raw forms are 400 INVALID_CURSOR.
+  const enc = (/** @type {unknown} */ v) => Buffer.from(JSON.stringify(v)).toString('base64url');
+  const cases = {
+    '/v1/flags': ['b.two', 'x!y', enc({ key: 'Not A Key' }), enc({ seq: 3 })],
+    '/v1/segments': ['some.segment', enc([1]), enc({ id: 'chg_mgx1k2ab0123456789abcdef' })],
+    '/v1/changes': ['chg_mgx1k2ab0123456789abcdef', enc({ id: 'nope' }), enc({ key: 'a.one' })],
+    '/v1/history': ['811', enc({ seq: 0 }), enc({ seq: '5' })],
+    '/v1/flags/a.one/history': ['12', enc({ key: 'a.one' }), 'garbage'],
+  };
+  for (const [url, bads] of Object.entries(cases)) {
+    for (const bad of bads) {
+      const r = await app.inject({ url: `${url}?cursor=${encodeURIComponent(bad)}`, headers: bearer(READ_KEY) });
+      assert.deepEqual([r.statusCode, r.json().error.code], [400, 'INVALID_CURSOR'], `${url} ${bad}`);
+    }
+  }
   assert.equal((await app.inject({ url: '/v1/flags?tag=x', headers: bearer(READ_KEY) })).json().items.length, 1);
   assert.equal((await app.inject({ url: '/v1/flags?q=three', headers: bearer(READ_KEY) })).json().items.length, 1);
   assert.equal((await app.inject({ url: '/v1/flags?limit=999', headers: bearer(READ_KEY) })).statusCode, 400);

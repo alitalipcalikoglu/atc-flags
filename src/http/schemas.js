@@ -6,6 +6,8 @@ export class Schemas {
   static ATTR_NAME = /^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/;
 
   static key = { type: 'string', pattern: '^[a-z0-9]+([.\\-_][a-z0-9]+)*$', maxLength: 80 };
+  /** Opaque list cursor (core `Cursor`); its content is checked when it is decoded. */
+  static cursor = { type: 'string', minLength: 1, maxLength: 512 };
   static env = { type: 'string', pattern: '^[a-z][a-z0-9-]{0,31}$' };
   static kind = { type: 'string', enum: ['boolean', 'string', 'number', 'json'] };
   static tags = { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 40 } };
@@ -33,7 +35,7 @@ export class Schemas {
   };
   static createSegment = Schemas.body(['key'], { key: Schemas.key, description: Schemas.description, rules: { type: 'array', maxItems: 100 } });
   static patchSegment = { type: 'object', additionalProperties: false, minProperties: 1, properties: { description: Schemas.description, rules: { type: 'array', maxItems: 100 } } };
-  static segmentsQuery = { type: 'object', additionalProperties: false, properties: { q: { type: 'string', minLength: 1, maxLength: 120 }, limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$' }, cursor: Schemas.key } };
+  static segmentsQuery = { type: 'object', additionalProperties: false, properties: { q: { type: 'string', minLength: 1, maxLength: 120 }, limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$' }, cursor: Schemas.cursor } };
   static copyEnv = Schemas.body(['to'], { to: Schemas.env });
 
   static keyParams = { type: 'object', properties: { key: Schemas.key }, required: ['key'] };
@@ -45,14 +47,14 @@ export class Schemas {
     properties: {
       q: { type: 'string', minLength: 1, maxLength: 120 }, tag: { type: 'string', minLength: 1, maxLength: 40 }, kind: Schemas.kind,
       archived: { type: 'string', enum: ['true', 'false'] }, stale: { type: 'string', enum: ['true'] },
-      limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$' }, cursor: Schemas.key,
+      limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$' }, cursor: Schemas.cursor,
     },
   };
 
   static changeParams = { type: 'object', properties: { id: { type: 'string', pattern: Ids.pattern('chg') } }, required: ['id'] };
-  static changesQuery = { type: 'object', additionalProperties: false, properties: { status: { type: 'string', enum: ['pending', 'approved', 'rejected', 'expired'] }, key: Schemas.key, limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: { type: 'string', pattern: Ids.pattern('chg') } } };
+  static changesQuery = { type: 'object', additionalProperties: false, properties: { status: { type: 'string', enum: ['pending', 'approved', 'rejected', 'expired'] }, key: Schemas.key, limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: Schemas.cursor } };
   static rejectChange = { type: ['object', 'null'], additionalProperties: false, properties: { note: { type: 'string', maxLength: 500 } } };
-  static historyQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: { type: 'string', pattern: '^[0-9]{1,15}$' } } };
+  static historyQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: Schemas.cursor } };
 
   static context = {
     type: 'object', additionalProperties: false,

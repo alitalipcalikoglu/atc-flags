@@ -234,9 +234,7 @@ paths:
           in: query
           schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$" }
           description: Default 50, max 200.
-        - name: cursor
-          in: query
-          schema: { $ref: "#/components/schemas/FlagKey" }
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
           description: Page of flags.
@@ -247,8 +245,8 @@ paths:
                 required: [items, nextCursor]
                 properties:
                   items: { type: array, items: { $ref: "#/components/schemas/Flag" } }
-                  nextCursor: { type: [string, "null"] }
-        "400": { $ref: "#/components/responses/ValidationFailed" }
+                  nextCursor: { type: [string, "null"], description: Opaque cursor for the next page, or null on the last page. }
+        "400": { $ref: "#/components/responses/ListBadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "429": { $ref: "#/components/responses/RateLimited" }
@@ -388,14 +386,14 @@ paths:
       parameters:
         - { name: q, in: query, schema: { type: string, minLength: 1, maxLength: 120 }, description: "Substring filter on key/description." }
         - { name: limit, in: query, schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$" }, description: "Default 50, max 200." }
-        - { name: cursor, in: query, schema: { $ref: "#/components/schemas/FlagKey" } }
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
           description: Page of segments.
           content:
             application/json:
-              schema: { type: object, required: [items, nextCursor], properties: { items: { type: array, items: { $ref: "#/components/schemas/Segment" } }, nextCursor: { type: [string, "null"] } } }
-        "400": { $ref: "#/components/responses/ValidationFailed" }
+              schema: { type: object, required: [items, nextCursor], properties: { items: { type: array, items: { $ref: "#/components/schemas/Segment" } }, nextCursor: { type: [string, "null"], description: Opaque cursor for the next page, or null on the last page. } } }
+        "400": { $ref: "#/components/responses/ListBadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "429": { $ref: "#/components/responses/RateLimited" }
@@ -468,10 +466,10 @@ paths:
       parameters:
         - $ref: "#/components/parameters/KeyParam"
         - $ref: "#/components/parameters/HistoryLimit"
-        - $ref: "#/components/parameters/HistoryBefore"
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200": { $ref: "#/components/responses/HistoryPage" }
-        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "400": { $ref: "#/components/responses/ListBadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/FlagNotFound" }
@@ -488,13 +486,14 @@ paths:
         - { name: status, in: query, required: false, schema: { type: string, enum: [pending, approved, rejected, expired] } }
         - { name: key, in: query, required: false, schema: { $ref: "#/components/schemas/FlagKey" } }
         - { name: limit, in: query, required: false, schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|100)$" } }
-        - { name: cursor, in: query, required: false, description: Opaque `nextCursor` from the previous page., schema: { type: string, pattern: "^chg_[0-9a-z]{6,12}[0-9a-f]{16}$" } }
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
           description: Requests.
           content:
             application/json:
               schema: { type: object, required: [items, nextCursor, protectedEnvs, approvalTtlHours, approverRole], properties: { items: { type: array, items: { $ref: "#/components/schemas/Change" } }, nextCursor: { type: [string, "null"] }, protectedEnvs: { type: array, items: { type: string } }, approvalTtlHours: { type: integer }, approverRole: { type: string, enum: [read, write, readwrite, admin] } } }
+        "400": { $ref: "#/components/responses/ListBadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
@@ -555,10 +554,10 @@ paths:
       x-stack-visibility: authenticated
       parameters:
         - $ref: "#/components/parameters/HistoryLimit"
-        - $ref: "#/components/parameters/HistoryBefore"
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200": { $ref: "#/components/responses/HistoryPage" }
-        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "400": { $ref: "#/components/responses/ListBadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "429": { $ref: "#/components/responses/RateLimited" }
@@ -860,11 +859,12 @@ components:
       in: query
       schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|100)$" }
       description: Default 50, max 100.
-    HistoryBefore:
+    Cursor:
       name: cursor
       in: query
-      schema: { type: string, pattern: "^[0-9]{1,15}$" }
-      description: Opaque `nextCursor` from the previous page.
+      required: false
+      schema: { type: string, minLength: 1, maxLength: 512 }
+      description: Opaque `nextCursor` from the previous page of the same list; anything else is `400 INVALID_CURSOR`.
 
   responses:
     Unauthorized:
@@ -887,6 +887,12 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/ErrorEnvelope" }
           example: { error: { code: RATE_LIMITED, message: "rate limit exceeded, retry in 42" } }
+    ListBadRequest:
+      description: "`VALIDATION_FAILED` (malformed query) or `INVALID_CURSOR` (a `cursor` this list did not issue)."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+          example: { error: { code: INVALID_CURSOR, message: cursor is not valid } }
     ValidationFailed:
       description: Request shape failed JSON-Schema validation (`VALIDATION_FAILED`).
       content:

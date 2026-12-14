@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { Cursor, CursorError } from '@atc-web/atc-service-core/pagination';
 import { FlagError } from '../src/domain/errors.js';
 import { Evaluator } from '../src/domain/evaluator.js';
 import { ValueCheck } from '../src/domain/value-check.js';
@@ -117,7 +118,8 @@ test('FlagService: environment state, copy, evaluate with cache, snapshot', () =
   assert.deepEqual(service.list({ tag: 'x' }, { limit: 10 }).items.map((f) => f.key), ['a.two']);
   assert.deepEqual(service.list({ archived: true }, { limit: 10 }).items.map((f) => f.key), ['banner']);
   assert.deepEqual(service.list({ q: 'two' }, { limit: 10 }).items.map((f) => f.key), ['a.two']);
-  err(() => service.list({}, { limit: 1, cursor: 'Bad!' }), 'INVALID_CURSOR');
+  // Regression: the flag cursor is the core opaque cursor; a raw key (the old form) or a wrong shape is CursorError.
+  for (const bad of ['Bad!', 'banner', Cursor.encode({ key: 'Bad Key' }), Cursor.encode({ seq: 1 })]) assert.throws(() => service.list({}, { limit: 1, cursor: bad }), CursorError, bad);
 });
 
 test('FlagService: every change is published as flag.changed without values; failed changes publish nothing', () => {
