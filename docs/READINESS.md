@@ -12,7 +12,7 @@ rules on user id / email / attributes, and a full change history.
   request still succeeds — the `AuditClient.hook` `onSend` hook checks `client?.enabled` and is a
   no-op when there is no target. When set, every successful (or 403-denied) write on a route
   carrying `config.audit` is queued in memory (`AuditClient.record`) and flushed in the background
-  on a 2s timer (`flushMs`, `src/net/audit-client.js`); the outbound `POST {AUDIT_URL}/v1/events/batch`
+  on a 2s timer (`flushMs`, `@atc-web/atc-service-core/audit`); the outbound `POST {AUDIT_URL}/v1/events/batch`
   call never sits on the request path, so an unreachable or slow audit service never slows down or
   fails a flags request. If audit stays unreachable, events accumulate in an in-memory ring buffer
   (`MAX_BUFFER = 5_000`, oldest dropped with a warning once full) and are lost on process restart —
@@ -115,11 +115,13 @@ should have already run (the ecosystem file's own comment says as much).
 Only the audit forwarding path retries, and only on its own background timer — never in the
 request path. `AuditClient.#send` retries up to `MAX_ATTEMPTS = 6` per batch, with backoff
 `min(30_000, 500 * 2 ** attempt)`ms between attempts (500ms, 1s, 2s, 4s, 8s, 16s — capped at 30s),
-no jitter. A 2xx response marks the batch sent; a 4xx other than 429 is treated as permanently
-rejected and the batch is dropped (logged, counted in `stats.dropped`) rather than retried; a 429,
-5xx, network error, or timeout is retried within the same `#send` call, and if all 6 attempts are
-exhausted the batch stays in the buffer for the *next* scheduled flush (every `flushMs = 2_000`ms)
-rather than being retried immediately. Logic lives entirely in `src/net/audit-client.js`.
+no jitter. A 2xx response marks the batch sent. A 400, 413 or 422 from the audit service halves the
+batch until the invalid event stands alone; only that one is dropped (logged, counted in
+`stats.dropped`). A 401, 403, 404, redirect or a 400 that is not the audit service's own keeps every
+event and pauses the timer (5 s doubling to 5 min). A 408, 425, 429, 5xx, network error or timeout is
+retried within the same `#send` call, and if all 6 attempts are exhausted the batch stays in the
+buffer for the *next* scheduled flush (every `flushMs = 2_000`ms). The logic is `AuditClient` in
+`@atc-web/atc-service-core/audit`.
 
 ## Idempotency
 - `POST /v1/flags` (create) is **not** idempotent: a repeat with the same `key` fails
@@ -172,8 +174,12 @@ another service's data).
   backed by the database. `GET /v1/stats`'s `evaluations` field is the same counter.
 - `flags_process_uptime_seconds` — process-local (`process.uptime()`), resets on restart.
 
+`audit_forward_enabled`, `audit_forward_events_total{result}`, `audit_forward_pending` and
+`audit_forward_refused_status` cover audit forwarding (process-local, reset on restart):
+alert on a rising `dropped`, a `pending` that does not drain or a non-zero `refused_status`.
+
 ## Logging
-Fastify's default request logger is active (`requestIdHeader: 'x-request-id'`, `genReqId:
+Fastify's default request logger is active (inbound `X-Request-Id` up to 128 characters, `genReqId:
 randomUUID`), so every log line carries `reqId` per the vocabulary in
 [OBSERVABILITY.md](../../atc-stack/docs/OBSERVABILITY.md), and `req.headers.authorization` is redacted.
 Fields this service does **not** yet emit: `traceId`, `spanId`, `route`/`op` (Fastify logs the raw
@@ -185,7 +191,7 @@ object passed to `request.log.error({ err }, 'unhandled error')` — it is not a
 field on every log line.
 
 ## Tracing
-`atc-flags` accepts whatever `X-Request-Id` its caller sends (`requestIdHeader: 'x-request-id'`, no
+`atc-flags` takes over an `X-Request-Id` of up to 128 characters from its caller and replaces a longer one (no
 trust gate — per [OBSERVABILITY.md](../../atc-stack/docs/OBSERVABILITY.md) this is an internal service
 reached only from gateway, console or peer services, never directly from an untrusted client) and
 generates one (`randomUUID()`) when absent. Also parses an inbound `traceparent` via

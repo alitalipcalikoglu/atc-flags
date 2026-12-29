@@ -127,6 +127,7 @@ test('API: evaluate (GET and POST), details, snapshot with ETag, stats, metrics'
   assert.equal(prod.enabled, 4);
   assert.equal(prod.evaluations, 2, 'the rejected request is not an evaluation');
   const m = await app.inject({ url: '/metrics', headers: bearer(READ_KEY) });
+  assert.match(m.body, /^audit_forward_refused_status 0$/m);
   assert.match(m.body, /flags_total\{state="active"\} 4/);
   assert.match(m.body, /flags_enabled\{env="prod"\} 4/);
   assert.match(m.body, /flags_evaluations_total\{env="prod"\} 2/);
