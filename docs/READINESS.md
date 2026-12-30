@@ -29,7 +29,7 @@ Engine: SQLite via `node:sqlite`'s `DatabaseSync` (`src/db.js`), WAL journal mod
 NORMAL`, `busy_timeout = 5000`, foreign keys on. File location: `DB_PATH`, default
 `./data/flags.db` (Docker image sets `/data/flags.db` with `/data` as a declared volume).
 
-Schema (6 migrations in `Database.MIGRATIONS`: v1 the base tables below, v2 the `changes` table of the two-person rule, v3 its rebuild as `changes_v2` so flag-level actions go through approval too, v4 prerequisites, variations, `segments`, `flag_evals` and the `changes` rebuild with `expires_at` and the `expired` status, v5 the `changes` rebuild that admits the `segment` kind, v6 `changes.segment_pins`):
+Schema (7 migrations in `Database.MIGRATIONS`: v1 the base tables below, v2 the `changes` table of the two-person rule, v3 its rebuild as `changes_v2` so flag-level actions go through approval too, v4 prerequisites, variations, `segments`, `flag_evals` and the `changes` rebuild with `expires_at` and the `expired` status, v5 the `changes` rebuild that admits the `segment` kind, v6 `changes.segment_pins`, v7 moves the history rows of rejected and expired segment changes to the segment's key):
 - `flags` — one row per flag key: `key` (PK), `kind`, `description`, `tags` (JSON array), `archived`,
   `rollout_salt`, `prerequisites` (JSON array), `created_by`, `created_at`, `updated_at`.
 - `flag_envs` — one row per (flag, environment): `key`, `env`, `enabled`, `value`, `off_value`,

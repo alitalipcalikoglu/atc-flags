@@ -1,6 +1,7 @@
 import { Ids } from '@atc-web/atc-service-core/ids';
 import { FlagError } from './errors.js';
 import { FlagService } from './flag-service.js';
+import { SegmentService } from './segment-service.js';
 
 /** @typedef {import('../db.js').Database} Database */
 
@@ -42,7 +43,7 @@ export class ChangeRequests {
    * @param {FlagService} deps.service
    * @param {string[]} deps.protectedEnvs
    * @param {number} [deps.ttlMs]  How long a pending request may wait for a decision.
-   * @param {import('./segment-service.js').SegmentService|null} [deps.segments]  Needed for `segment` changes.
+   * @param {SegmentService|null} [deps.segments]  Needed for `segment` changes.
    */
   constructor({ db, service, protectedEnvs, ttlMs = ChangeRequests.DEFAULT_TTL_MS, segments = null }) {
     this.db = db;
@@ -56,11 +57,17 @@ export class ChangeRequests {
       decide: db.prepare('UPDATE changes SET status = ?, decided_by = ?, decided_at = ?, note = ? WHERE id = ? AND status = \'pending\''),
       pendingCount: db.prepare('SELECT COUNT(*) AS n FROM changes WHERE status = \'pending\''),
       pendingCountIn: db.prepare(`SELECT COUNT(*) AS n FROM changes WHERE status = 'pending' AND ${ChangeRequests.#IN_SCOPE}`),
-      pendingFor: db.prepare('SELECT * FROM changes WHERE flag_key = ? AND status = \'pending\''),
+      pendingFor: db.prepare('SELECT * FROM changes WHERE flag_key = ? AND kind != \'segment\' AND status = \'pending\''),
+      pendingForSegment: db.prepare('SELECT * FROM changes WHERE flag_key = ? AND kind = \'segment\' AND status = \'pending\''),
       // Rows from before the column have no expires_at: they lapse ttl after their request time.
       lapsed: db.prepare('SELECT * FROM changes WHERE status = \'pending\' AND COALESCE(expires_at, requested_at + ?) <= ?'),
       purge: db.prepare('DELETE FROM changes WHERE status != \'pending\' AND decided_at < ?'),
     };
+  }
+
+  /** The history a change belongs to: a flag and a segment may have the same key. @param {ChangeRow} c */
+  static #historyKey(c) {
+    return c.kind === 'segment' ? SegmentService.historyKey(c.flag_key) : c.flag_key;
   }
 
   /** When a request made at `requestedAt` lapses. @param {ChangeRow} c */
@@ -81,7 +88,7 @@ export class ChangeRequests {
       for (const c of rows) {
         const note = `expired: no decision within ${Math.round(this.ttlMs / 3_600_000)} h`;
         this.stmt.decide.run('expired', null, now, note, c.id);
-        this.service.history.record({ key: c.flag_key, env: c.env, action: 'change.expired', actor: 'system', before: null, after: { change: c.id, note } }, now);
+        this.service.history.record({ key: ChangeRequests.#historyKey(c), env: c.env, action: 'change.expired', actor: 'system', before: null, after: { change: c.id, note } }, now);
       }
       return rows.length;
     };
@@ -132,7 +139,7 @@ export class ChangeRequests {
     const id = Ids.create('chg', now);
     this.db.transaction(() => {
       this.stmt.insert.run(id, key, env, 'segment', JSON.stringify({ rules }), Number(seg.version), '{}', actor, now, now + this.ttlMs);
-      this.service.history.record({ key: `segment:${key}`, env, action: 'change.requested', actor, before: { rules: JSON.parse(seg.rules) }, after: { change: id, kind: 'segment', rules } }, now);
+      this.service.history.record({ key: SegmentService.historyKey(key), env, action: 'change.requested', actor, before: { rules: JSON.parse(seg.rules) }, after: { change: id, kind: 'segment', rules } }, now);
     });
     return this.get(id);
   }
@@ -186,7 +193,7 @@ export class ChangeRequests {
       const note = `stale: the ${what} changed after the request`;
       this.db.transaction(() => {
         this.stmt.decide.run('rejected', actor, now, note, id);
-        this.service.history.record({ key: c.kind === 'segment' ? `segment:${c.flag_key}` : c.flag_key, env: c.env, action: 'change.rejected', actor, before: null, after: { change: id, note } }, now);
+        this.service.history.record({ key: ChangeRequests.#historyKey(c), env: c.env, action: 'change.rejected', actor, before: null, after: { change: id, note } }, now);
       });
       throw new FlagError('CHANGE_STALE', `the ${what} changed after this request; it was closed, request the change again`);
     }
@@ -219,11 +226,24 @@ export class ChangeRequests {
    * @param {string} key @param {string} actor @param {string} note @param {number} now @param {string} [except] The change being approved.
    */
   closeForFlag(key, actor, note, now, except) {
-    const rows = /** @type {ChangeRow[]} */ (this.stmt.pendingFor.all(key)).filter((c) => c.id !== except);
+    return this.#close(/** @type {ChangeRow[]} */ (this.stmt.pendingFor.all(key)).filter((c) => c.id !== except), actor, note, now);
+  }
+
+  /**
+   * The same for a segment that is being deleted. Left open, its request would fit a segment created
+   * later under the same key, whose versions start over.
+   * @param {string} key @param {string} actor @param {string} note @param {number} now
+   */
+  closeForSegment(key, actor, note, now) {
+    return this.#close(/** @type {ChangeRow[]} */ (this.stmt.pendingForSegment.all(key)), actor, note, now);
+  }
+
+  /** @param {ChangeRow[]} rows @param {string} actor @param {string} note @param {number} now */
+  #close(rows, actor, note, now) {
     const run = () => {
       for (const c of rows) {
         this.stmt.decide.run('rejected', actor, now, note, c.id);
-        this.service.history.record({ key: c.flag_key, env: c.env, action: 'change.rejected', actor, before: null, after: { change: c.id, note } }, now);
+        this.service.history.record({ key: ChangeRequests.#historyKey(c), env: c.env, action: 'change.rejected', actor, before: null, after: { change: c.id, note } }, now);
       }
       return rows.length;
     };
@@ -243,21 +263,22 @@ export class ChangeRequests {
     const c = this.#pending(id, now);
     this.db.transaction(() => {
       this.stmt.decide.run('rejected', actor, now, note, id);
-      this.service.history.record({ key: c.flag_key, env: c.env, action: 'change.rejected', actor, before: null, after: { change: id, note } }, now);
+      this.service.history.record({ key: ChangeRequests.#historyKey(c), env: c.env, action: 'change.rejected', actor, before: null, after: { change: id, note } }, now);
     });
     return this.get(id);
   }
 
   /**
    * Newest first.
-   * @param {{ status?: 'pending'|'approved'|'rejected'|'expired', key?: string, envs?: string[]|null, limit: number, before?: string }} q  `before`: id cursor (ids sort by creation time).
+   * @param {{ status?: 'pending'|'approved'|'rejected'|'expired', key?: string, segment?: string, envs?: string[]|null, limit: number, before?: string }} q  `key`: changes of that flag; `segment`: changes of that segment; `before`: id cursor (ids sort by creation time).
    * @returns {ChangeRow[]}
    */
   list(q) {
     /** @type {string[]} */ const where = [];
     /** @type {(string|number)[]} */ const args = [];
     if (q.status) { where.push('status = ?'); args.push(q.status); }
-    if (q.key) { where.push('flag_key = ?'); args.push(q.key); }
+    if (q.key) { where.push("flag_key = ? AND kind != 'segment'"); args.push(q.key); }
+    if (q.segment) { where.push("flag_key = ? AND kind = 'segment'"); args.push(q.segment); }
     if (q.envs) { where.push(ChangeRequests.#IN_SCOPE); args.push(JSON.stringify(q.envs), JSON.stringify(q.envs)); }
     if (q.before) { where.push('id < ?'); args.push(q.before); }
     return /** @type {ChangeRow[]} */ (this.db.prepare(`SELECT * FROM changes ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`).all(...args, q.limit));

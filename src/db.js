@@ -172,5 +172,12 @@ export class Database extends CoreDatabase {
     -- Digest of each segment's rules a pending change references, as they were when it was requested.
     ALTER TABLE changes ADD COLUMN segment_pins TEXT NOT NULL DEFAULT '{}';
     `,
+    `
+    -- Rejected and expired segment changes were logged under the bare key, in the history of a flag that
+    -- happens to have the same one; they belong to the segment's.
+    UPDATE history SET key = 'segment:' || key
+      WHERE action IN ('change.rejected', 'change.expired') AND key NOT LIKE 'segment:%'
+        AND json_extract(after, '$.change') IN (SELECT id FROM changes WHERE kind = 'segment');
+    `,
   ];
 }

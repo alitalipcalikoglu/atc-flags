@@ -39,11 +39,13 @@ The `r=<role>` part is optional (without it the last signed line is empty). When
 | `PATCH /v1/flags/:key` with `archived`, `reshuffle` or `prerequisites`; `DELETE /v1/flags/:key` | `flag` | the flag-level change, in every environment |
 | `PATCH /v1/segments/:key` with `rules` on a segment that flag rules reference | `segment` | the segment's new rules ([segments.md](segments.md)) |
 
+A flag and a segment may have the same key. `GET /v1/changes?key=beta` lists the changes of the flag, `GET /v1/changes?segment=beta` those of the segment; in the history the segment's rows carry the key `segment:beta`.
+
 ## Expiry
 
 A pending request that nobody approves or rejects within `APPROVAL_TTL_HOURS` (default 72) expires: status `expired`, `decidedBy` null, note `expired: no decision within 72 h`, a `change.expired` history row. The sweep runs every minute; a lapsed request someone tries to decide between sweeps is closed on the spot and refused with `409 CHANGE_EXPIRED`. Expired requests are listed with `GET /v1/changes?status=expired` and purged with the other decided requests after `HISTORY_RETENTION_DAYS`. `GET /v1/changes` also returns `approvalTtlHours` and `approverRole` so the console can show both.
 
-If the environment — or, for a copy, the source environment — changed after the request was made (another approval, an unprotected path, an approved archive or reshuffle of the flag), or a segment its rules reference was edited, deleted or created anew with other rules, the approval fails with `409 CHANGE_STALE` and the request is closed with a `change.rejected` history row: nobody applies something they did not review. Request it again. Deleting a flag closes its other pending requests the same way (`note: flag deleted`); decided requests are purged after `HISTORY_RETENTION_DAYS`.
+If the environment — or, for a copy, the source environment — changed after the request was made (another approval, an unprotected path, an approved archive or reshuffle of the flag), or a segment its rules reference was edited, deleted or created anew with other rules, the approval fails with `409 CHANGE_STALE` and the request is closed with a `change.rejected` history row: nobody applies something they did not review. Request it again. Deleting a flag closes its other pending requests the same way (`note: flag deleted`), deleting a segment those of the segment (`note: segment deleted`); decided requests are purged after `HISTORY_RETENTION_DAYS`.
 
 ## Rejecting
 

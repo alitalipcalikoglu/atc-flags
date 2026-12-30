@@ -10,7 +10,7 @@ class V3Database extends Database {
   static MIGRATIONS = Database.MIGRATIONS.slice(0, 3);
 }
 
-test('migrations 4 to 6: an existing database gains the new columns and tables; old rows read back with defaults', () => {
+test('migrations 4 to 7: an existing database gains the new columns and tables; old rows read back with defaults', () => {
   const dir = mkdtempSync(join(tmpdir(), 'flags-mig4-'));
   const path = join(dir, 'flags.db');
   try {
@@ -23,7 +23,7 @@ test('migrations 4 to 6: an existing database gains the new columns and tables; 
     old.close();
 
     const db = new Database(path);
-    assert.equal(db.schemaVersion, 6);
+    assert.equal(db.schemaVersion, 7);
     const flag = /** @type {any} */ (db.prepare('SELECT prerequisites FROM flags WHERE key = ?').get('legacy'));
     assert.equal(flag.prerequisites, '[]');
     const env = /** @type {any} */ (db.prepare('SELECT variations FROM flag_envs WHERE key = ?').get('legacy'));
@@ -38,6 +38,30 @@ test('migrations 4 to 6: an existing database gains the new columns and tables; 
     assert.deepEqual(tables, ['changes', 'flag_evals', 'segments']);
     const indexes = /** @type {{ name: string }[]} */ (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'changes_%' ORDER BY name").all()).map((r) => r.name);
     assert.deepEqual(indexes, ['changes_expiry', 'changes_flag', 'changes_status']);
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('migration 7: decided segment changes logged under a flag key move to the segment; flag rows stay', () => {
+  class V6Database extends Database {
+    static MIGRATIONS = Database.MIGRATIONS.slice(0, 6);
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'flags-mig7-'));
+  try {
+    const old = new V6Database(join(dir, 'flags.db'));
+    const change = old.prepare("INSERT INTO changes (id, flag_key, env, kind, payload, base_updated, status, requested_by, requested_at) VALUES (?, 'beta', 'prod', ?, '{}', 1, 'rejected', 'k', 1)");
+    change.run('chg_s', 'segment');
+    change.run('chg_f', 'flag');
+    const row = old.prepare('INSERT INTO history (key, env, action, actor, after, at) VALUES (?, ?, ?, ?, ?, 1)');
+    row.run('beta', 'prod', 'change.rejected', 'k', '{"change":"chg_s","note":null}');
+    row.run('beta', 'prod', 'change.expired', 'system', '{"change":"chg_f","note":"x"}');
+    row.run('segment:beta', 'prod', 'change.rejected', 'k', '{"change":"chg_s","note":"stale"}');
+    row.run('beta', null, 'flag.create', 'k', '{}');
+    old.close();
+    const db = new Database(join(dir, 'flags.db'));
+    assert.deepEqual(db.prepare('SELECT key FROM history ORDER BY id').all().map((r) => r.key), ['segment:beta', 'beta', 'segment:beta', 'beta']);
     db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });

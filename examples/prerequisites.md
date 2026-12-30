@@ -10,7 +10,7 @@ fcurl -X POST $FLAGS/v1/flags -d '{
 fcurl -X PATCH $FLAGS/v1/flags/checkout.v2 -d '{ "prerequisites": [ { "flagKey": "platform.new-ui" } ] }'
 ```
 
-`PATCH` replaces the list (`[]` removes every prerequisite). At most 10 per flag; each `flagKey` must exist (`400 INVALID_VALUE`). Under `PROTECTED_ENVS` the change is reviewed like archive and reshuffle (`202`, a `flag` change request), because it changes what every environment serves.
+`PATCH` replaces the list (`[]` removes every prerequisite). At most 10 per flag; each `flagKey` must exist and must not be archived (`400 INVALID_VALUE`; the same check runs when an archived flag with prerequisites is restored). Under `PROTECTED_ENVS` the change is reviewed like archive and reshuffle (`202`, a `flag` change request), because it changes what every environment serves.
 
 ## How evaluation reads them
 

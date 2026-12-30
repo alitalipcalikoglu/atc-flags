@@ -224,10 +224,10 @@ export class FlagsApi {
 
     // ---- change requests (two-person rule on PROTECTED_ENVS)
     api.get('/changes', { ...read, schema: { querystring: Schemas.changesQuery } }, async (request) => {
-      const q = /** @type {{ status?: any, key?: string, limit?: string, cursor?: string }} */ (request.query);
+      const q = /** @type {{ status?: any, key?: string, segment?: string, limit?: string, cursor?: string }} */ (request.query);
       const limit = q.limit ? Number(q.limit) : 50;
       const before = q.cursor ? Cursor.decode(q.cursor, FlagsApi.#isChangeCursor).id : undefined;
-      const rows = this.changes.list({ status: q.status, key: q.key, envs: request.apiKey.envs ?? null, limit: limit + 1, before });
+      const rows = this.changes.list({ status: q.status, key: q.key, segment: q.segment, envs: request.apiKey.envs ?? null, limit: limit + 1, before });
       const { items, nextCursor } = Page.of(rows, limit, (last) => ({ id: last.id }));
       return { items: items.map(changeView), nextCursor, protectedEnvs: this.config.protectedEnvs, approvalTtlHours: this.config.approvalTtlHours, approverRole: this.config.approverRole };
     });
@@ -276,7 +276,12 @@ export class FlagsApi {
       return { segment: Views.segment(row, seg.usedBy(row.key)) };
     });
     api.delete('/segments/:key', { config: { audit: AuditClient.route('atc-flags.segment.delete', (r) => ({ type: 'segment', id: /** @type {any} */ (r.params).key })) }, ...write, schema: { params: Schemas.keyParams } }, async (request, reply) => {
-      seg.remove(segKey(request), segWrite(request));
+      const k = segKey(request);
+      const who = segWrite(request);
+      this.db.transaction(() => {
+        this.changes.closeForSegment(k, who, 'segment deleted', Date.now());
+        seg.remove(k, who);
+      });
       return reply.code(204).send();
     });
 

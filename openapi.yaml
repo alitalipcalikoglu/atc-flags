@@ -281,7 +281,7 @@ paths:
         Updates description/tags/archived/reshuffle/prerequisites only — environment state is changed through
         `PATCH /v1/flags/{key}/envs/{env}`. `reshuffle: true` generates a new rollout salt (every
         percentage-rollout bucket reshuffles) and, like `archived` or `prerequisites` changing, bumps every
-        environment's version counter. `prerequisites` replaces the list: every named flag must exist and
+        environment's version counter. `prerequisites` replaces the list: every named flag must exist, must not be archived and
         following prerequisites from it must never lead back to this flag (`400 PREREQUISITE_CYCLE`, the
         path in `details.path`). Archiving a flag that other flags list as a prerequisite is refused
         (`409 FLAG_IN_USE`, `details.dependents`). Requires a `write`-capable key, and an unscoped one for
@@ -486,7 +486,8 @@ paths:
       x-stack-visibility: authenticated
       parameters:
         - { name: status, in: query, required: false, schema: { type: string, enum: [pending, approved, rejected, expired] } }
-        - { name: key, in: query, required: false, schema: { $ref: "#/components/schemas/FlagKey" } }
+        - { name: key, in: query, required: false, description: Changes of this flag; a segment with the same key is not included., schema: { $ref: "#/components/schemas/FlagKey" } }
+        - { name: segment, in: query, required: false, description: Changes of this segment (kind `segment`)., schema: { $ref: "#/components/schemas/FlagKey" } }
         - { name: limit, in: query, required: false, schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|100)$" } }
         - $ref: "#/components/parameters/Cursor"
       responses:

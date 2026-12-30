@@ -132,17 +132,21 @@ export class FlagService {
   }
 
   /**
-   * Check a prerequisite list for `key`: every flag exists, none is the flag itself, and following
+   * Check a prerequisite list for `key`: every flag exists and is not archived (an archived flag is
+   * never on, so the dependent could never be either), none is the flag itself, and following
    * prerequisites from them never leads back to `key` (`PREREQUISITE_CYCLE`).
    * @param {string} key @param {unknown} raw
    * @returns {Prerequisite[]}
    */
   validatePrerequisites(key, raw) {
     const list = ValueCheck.prerequisites(raw);
-    const graph = new Map(this.flags.salts().map((f) => [f.key, /** @type {Prerequisite[]} */ (JSON.parse(f.prerequisites)).map((p) => p.flagKey)]));
+    const flags = this.flags.salts();
+    const archived = new Set(flags.filter((f) => f.archived).map((f) => f.key));
+    const graph = new Map(flags.map((f) => [f.key, /** @type {Prerequisite[]} */ (JSON.parse(f.prerequisites)).map((p) => p.flagKey)]));
     for (const p of list) {
       if (p.flagKey === key) throw new FlagError('PREREQUISITE_CYCLE', `"${key}" cannot be its own prerequisite`, { path: [key, key] });
       if (!graph.has(p.flagKey)) throw new FlagError('INVALID_VALUE', `prerequisite flag "${p.flagKey}" does not exist`, { where: 'prerequisites', flagKey: p.flagKey });
+      if (archived.has(p.flagKey)) throw new FlagError('INVALID_VALUE', `prerequisite flag "${p.flagKey}" is archived`, { where: 'prerequisites', flagKey: p.flagKey });
       const path = FlagService.#pathTo(graph, p.flagKey, key);
       if (path) throw new FlagError('PREREQUISITE_CYCLE', `prerequisite "${p.flagKey}" depends on "${key}" (${[key, ...path].join(' -> ')})`, { path: [key, ...path] });
     }
@@ -185,6 +189,7 @@ export class FlagService {
     if (patch.archived !== undefined) next.archived = patch.archived ? 1 : 0;
     if (patch.reshuffle) next.rollout_salt = randomBytes(8).toString('hex');
     if (patch.prerequisites !== undefined) next.prerequisites = JSON.stringify(this.validatePrerequisites(key, patch.prerequisites));
+    else if (next.archived === 0 && row.archived === 1) this.validatePrerequisites(key, FlagService.prerequisitesOf(row)); // it comes back into use with them
     if (next.archived === 1 && row.archived === 0) this.#assertNotInUse(key, 'archived');
     const semantic = next.archived !== row.archived || Boolean(patch.reshuffle) || next.prerequisites !== row.prerequisites;
     this.#tx(() => {
