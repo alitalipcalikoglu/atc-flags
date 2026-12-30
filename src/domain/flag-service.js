@@ -394,7 +394,9 @@ export class FlagService {
     /** @type {Record<string, Evaluation>} */
     const results = {};
     const wanted = keys ?? [...entry.states.keys()];
-    for (const key of wanted) results[key] = FlagService.evaluateOne(entry, key, ctx);
+    /** @type {Map<string, Evaluation|null>} */
+    const decided = new Map();
+    for (const key of wanted) results[key] = FlagService.evaluateOne(entry, key, ctx, decided);
     this.#touchEvaluated(wanted.filter((k) => entry.states.has(k)), now);
     return { version: entry.version, results };
   }
@@ -402,17 +404,28 @@ export class FlagService {
   /**
    * One flag against a cached environment: every prerequisite must evaluate on (reasons `rule`,
    * `default`, `rollout`, `variation`) and, when the prerequisite names a variation, to that
-   * variation; otherwise the flag serves `offValue` with reason `prerequisite`. Cycles are refused
-   * on write, `seen` only guards against a corrupted store.
-   * @param {EnvCache} entry @param {string} key @param {Context} ctx @param {Set<string>} [seen]
+   * variation; otherwise the flag serves `offValue` with reason `prerequisite`. `decided` holds the
+   * results for this context, so a flag reached over several paths is decided once: the same answer
+   * on each, and no work that multiplies per level. Null marks a flag still being decided; cycles
+   * are refused on write, meeting one means a corrupted store.
+   * @param {EnvCache} entry @param {string} key @param {Context} ctx @param {Map<string, Evaluation|null>} decided
    * @returns {Evaluation}
    */
-  static evaluateOne(entry, key, ctx, seen = new Set()) {
+  static evaluateOne(entry, key, ctx, decided) {
     const s = entry.states.get(key);
-    if (!s || seen.has(key)) return { value: null, reason: 'missing' };
-    seen.add(key);
+    const known = decided.get(key);
+    if (known) return known;
+    if (!s || known === null) return { value: null, reason: 'missing' };
+    decided.set(key, null);
+    const result = FlagService.#decide(entry, s, ctx, decided);
+    decided.set(key, result);
+    return result;
+  }
+
+  /** @param {EnvCache} entry @param {any} s The flag's cached state. @param {Context} ctx @param {Map<string, Evaluation|null>} decided @returns {Evaluation} */
+  static #decide(entry, s, ctx, decided) {
     for (const p of s.prerequisites) {
-      const r = FlagService.evaluateOne(entry, p.flagKey, ctx, seen);
+      const r = FlagService.evaluateOne(entry, p.flagKey, ctx, decided);
       if (!FlagService.ON.has(r.reason) || (p.variation !== undefined && r.variation !== p.variation)) return { value: s.state.offValue, reason: 'prerequisite', prerequisite: p.flagKey };
     }
     return Evaluator.evaluate(s.state, s.salt, ctx, entry.segments);

@@ -50,25 +50,25 @@ export class LocalFlags {
   }
 
   /** @param {string} key @param {{ userId?: string, email?: string, attrs?: Record<string, string> }} ctx */
-  evaluate(key, ctx = {}, seen = new Set()) {
-    const f = this.flags[key];
-    if (!f || seen.has(key)) return undefined;
-    seen.add(key);
-    // Prerequisites first: each must be on for this context (and on the named variation when given).
-    for (const p of f.prerequisites ?? []) {
-      const r = this.detail(p.flagKey, ctx, seen);
-      if (!r || !r.on || (p.variation !== undefined && r.variation !== p.variation)) return f.offValue;
-    }
-    return this.detail(key, ctx, new Set(seen)).value;
+  evaluate(key, ctx = {}) {
+    return this.detail(key, ctx, new Map())?.value;
   }
 
-  /** The decision with its side (`on`) and variation, mirroring the server's reasons. @param {string} key @param {any} ctx @param {Set<string>} seen */
-  detail(key, ctx, seen) {
-    const f = this.flags[key];
+  /** The decision with its side (`on`) and variation; `decided` keeps it, so a flag several others depend on is decided once. @param {string} key @param {any} ctx @param {Map<string, any>} decided */
+  detail(key, ctx, decided) {
+    if (!decided.has(key)) {
+      decided.set(key, undefined);
+      decided.set(key, this.decide(this.flags[key], ctx, decided));
+    }
+    return decided.get(key);
+  }
+
+  /** Mirrors the server's reasons. @param {any} f @param {any} ctx @param {Map<string, any>} decided */
+  decide(f, ctx, decided) {
     if (!f) return undefined;
+    // Prerequisites first: each must be on for this context (and on the named variation when given).
     for (const p of f.prerequisites ?? []) {
-      if (seen.has(p.flagKey)) return { value: f.offValue, on: false };
-      const r = this.detail(p.flagKey, ctx, new Set([...seen, p.flagKey]));
+      const r = this.detail(p.flagKey, ctx, decided);
       if (!r || !r.on || (p.variation !== undefined && r.variation !== p.variation)) return { value: f.offValue, on: false };
     }
     if (!f.enabled) return { value: f.offValue, on: false };

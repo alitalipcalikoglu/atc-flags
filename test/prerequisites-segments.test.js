@@ -46,6 +46,38 @@ test('prerequisites: validated on write, cycles refused, dependents block archiv
   assert.equal((await call('DELETE', '/v1/flags/platform.new-ui')).statusCode, 204);
 });
 
+test('prerequisites: a flag reached over several paths counts on each, and shared levels are decided once', async (t) => {
+  const { app, service } = await buildApp();
+  t.after(() => app.close());
+  const add = async (/** @type {string} */ key, /** @type {string[]} */ on = []) => {
+    const r = await app.inject({ method: 'POST', url: '/v1/flags', headers: bearer(RW_KEY), payload: { key, kind: 'boolean', enabled: true, prerequisites: on.map((flagKey) => ({ flagKey })) } });
+    assert.equal(r.statusCode, 201, r.body);
+  };
+  await add('d');
+  await add('b', ['d']);
+  await add('c', ['d']);
+  await add('a', ['b', 'c']);
+  await add('a.direct', ['b', 'd']);
+  const evaluate = (/** @type {string[]|undefined} */ keys = undefined) => service.evaluate('dev', { userId: 'u1' }, keys).results;
+  for (const key of ['a', 'a.direct']) assert.deepEqual(evaluate([key])[key], { value: true, reason: 'default' });
+  assert.deepEqual(Object.values(evaluate()).map((r) => r.reason), Array(5).fill('default'));
+  await app.inject({ method: 'PATCH', url: '/v1/flags/d/envs/dev', headers: bearer(RW_KEY), payload: { enabled: false } });
+  assert.deepEqual(evaluate(['a']).a, { value: false, reason: 'prerequisite', prerequisite: 'b' });
+
+  // Seven levels of ten flags, each depending on the whole level below: ten million paths.
+  /** @type {string[]} */
+  let below = [];
+  for (let level = 0; level < 7; level++) {
+    const keys = Array.from({ length: 10 }, (_, i) => `l${level}.f${i}`);
+    for (const key of keys) await add(key, below);
+    below = keys;
+  }
+  const real = Evaluator.evaluate;
+  let calls = 0;
+  t.mock.method(Evaluator, 'evaluate', (/** @type {Parameters<typeof real>} */ ...args) => { calls += 1; if (calls > 1_000) throw new Error('decided over and over'); return real.apply(Evaluator, args); });
+  assert.deepEqual([evaluate(['l6.f0'])['l6.f0'].value, calls], [true, 61]);
+});
+
 test('segments: CRUD, references from rules, delete refused while referenced, evaluation resolves them', async (t) => {
   const { app } = await buildApp();
   t.after(() => app.close());

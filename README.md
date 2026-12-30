@@ -108,7 +108,7 @@ Scenario walkthroughs for every feature live in [examples/](examples/README.md).
 
 All settings come from environment variables and are validated at startup. See [.env.example](.env.example). Required: `FLAGS_API_KEYS`.
 
-`TRUST_PROXY_HOPS` (default `0`) is the number of reverse proxies in front of this service that append to `X-Forwarded-For`; the client address is the entry the outermost of them added, and the socket's own address when the header has fewer entries. Behind atc-gateway that is `1` plus the gateway's own `TRUST_PROXY_HOPS`. The former `TRUST_PROXY` is refused at startup.
+`TRUSTED_PROXIES` (default empty) lists the reverse proxies whose `X-Forwarded-*` headers count: addresses and CIDR ranges, IPv4 and IPv6, comma separated, no host names. From a listed peer the client is the first address in `X-Forwarded-For`, from the right, that is not listed; the forwarding headers of any other peer are ignored and its socket address counts, so the service may be reachable directly and through a proxy. Behind atc-gateway list the address the gateway connects from (`127.0.0.1,::1` on one host, the container's fixed address in a Compose network), nothing in front of it, and never a range clients connect from. An unusable entry, or a leftover `TRUST_PROXY` or `TRUST_PROXY_HOPS`, stops the start.
 
 Approvals: `APPROVAL_TTL_HOURS` (default `72`) is how long a pending change request waits for a decision before it expires (status `expired`, swept every minute and checked at decision time); `APPROVER_ROLE` (default `admin`, one of `read`, `write`, `readwrite`, `admin`) is the role a key, and a console-signed person, needs to approve. `STALE_AFTER_DAYS` (default `30`) is the window after which an un-evaluated or fully-on flag is reported stale.
 
@@ -170,7 +170,7 @@ correct data but disagree with each other on stats — this topology is not test
 ## Observability
 
 Requests are logged with `reqId` (accepts or generates `X-Request-Id`) and `traceId`/`spanId` (a
-trusted inbound `traceparent`, gated on `TRUST_PROXY_HOPS`, continues the caller's trace with a fresh
+trusted inbound `traceparent`, gated on `TRUSTED_PROXIES`, continues the caller's trace with a fresh
 span-id for this hop; see [OBSERVABILITY.md](../atc-stack/docs/OBSERVABILITY.md)). `/health` is a static check; `/ready` pings the database, cached for
 10s, and never mutates state. See [docs/READINESS.md](docs/READINESS.md) for the full contract.
 

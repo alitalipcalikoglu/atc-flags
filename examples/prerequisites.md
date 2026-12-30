@@ -21,7 +21,7 @@ fcurl "$FLAGS/v1/evaluate?env=prod&userId=u_7&keys=checkout.v2&details=true"
 # { "flags": { "checkout.v2": { "value": false, "reason": "prerequisite", "prerequisite": "platform.new-ui" } } }
 ```
 
-A disabled, archived, deleted or itself-blocked prerequisite blocks the dependent. Prerequisites chain (`a` needs `b`, `b` needs `c`), every link is checked. The dependent flag's own rules never run while a prerequisite blocks it.
+A disabled, archived, deleted or itself-blocked prerequisite blocks the dependent. Prerequisites chain (`a` needs `b`, `b` needs `c`), every link is checked. Several paths may lead to the same flag (`a` needs `b` and `c`, both need `d`): it is decided once per context and counts the same on each path. The dependent flag's own rules never run while a prerequisite blocks it.
 
 ## Cycles
 
