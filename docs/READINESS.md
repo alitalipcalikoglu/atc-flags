@@ -179,11 +179,16 @@ another service's data).
 alert on a rising `dropped`, a `pending` that does not drain or a non-zero `refused_status`.
 
 ## Logging
+
+Request lines name the route (`req.url` is its pattern, with generated ids filled in), never the URL: no query string,
+address, search term or token. Error texts lose credentials, path and query of URLs, e-mail addresses and quoted JSON
+input (service-core `LogFields`).
+
 Fastify's default request logger is active (inbound `X-Request-Id` up to 128 characters, `genReqId:
 randomUUID`), so every log line carries `reqId` per the vocabulary in
 [OBSERVABILITY.md](../../atc-stack/docs/OBSERVABILITY.md), and `req.headers.authorization` is redacted.
-Fields this service does **not** yet emit: `traceId`, `spanId`, `route`/`op` (Fastify logs the raw
-`req.url`, not a normalised operation name), `durationMs` (Fastify's default field is
+Fields this service does **not** yet emit: `traceId`, `spanId`, `route`/`op` as a field of its own
+(`req.url` holds the route pattern), `durationMs` (Fastify's default field is
 `responseTime`, same idea, different name), `upstream`/`upstreamMs` (flags makes no proxied
 upstream call in the request path), `service`, `version`. `code` appears in every JSON error body
 (`{ error: { code, message } }`) but is only additionally logged for 500s, via the generic `err`
