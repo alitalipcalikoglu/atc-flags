@@ -39,7 +39,7 @@ export class FlagsApi {
    * @param {string} deps.version
    * @param {import('../types.js').Logger} [deps.logger]
    * @param {import('@atc-web/atc-service-core/audit').AuditClient} [deps.audit]
-   * @param {import('../events/event-publisher.js').EventPublisher} [deps.publisher]
+   * @param {import('@atc-web/atc-service-core/events').EventPublisher} [deps.publisher]
    */
   constructor({ config, audit, publisher, service, segmentService, flags, history, db, version, logger }) {
     this.config = config;
