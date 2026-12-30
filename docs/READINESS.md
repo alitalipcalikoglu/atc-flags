@@ -29,7 +29,7 @@ Engine: SQLite via `node:sqlite`'s `DatabaseSync` (`src/db.js`), WAL journal mod
 NORMAL`, `busy_timeout = 5000`, foreign keys on. File location: `DB_PATH`, default
 `./data/flags.db` (Docker image sets `/data/flags.db` with `/data` as a declared volume).
 
-Schema (5 migrations in `Database.MIGRATIONS`: v1 the base tables below, v2 the `changes` table of the two-person rule, v3 its rebuild as `changes_v2` so flag-level actions go through approval too, v4 prerequisites, variations, `segments`, `flag_evals` and the `changes` rebuild with `expires_at` and the `expired` status, v5 the `changes` rebuild that admits the `segment` kind):
+Schema (6 migrations in `Database.MIGRATIONS`: v1 the base tables below, v2 the `changes` table of the two-person rule, v3 its rebuild as `changes_v2` so flag-level actions go through approval too, v4 prerequisites, variations, `segments`, `flag_evals` and the `changes` rebuild with `expires_at` and the `expired` status, v5 the `changes` rebuild that admits the `segment` kind, v6 `changes.segment_pins`):
 - `flags` — one row per flag key: `key` (PK), `kind`, `description`, `tags` (JSON array), `archived`,
   `rollout_salt`, `prerequisites` (JSON array), `created_by`, `created_at`, `updated_at`.
 - `flag_envs` — one row per (flag, environment): `key`, `env`, `enabled`, `value`, `off_value`,
@@ -44,8 +44,8 @@ Schema (5 migrations in `Database.MIGRATIONS`: v1 the base tables below, v2 the 
 - `eval_counts` — lifetime evaluation counts per environment, flushed from memory every few seconds.
 - `history` — append-only change log: `id` (autoincrement PK), `key`, `env`, `action`, `actor`,
   `before`, `after` (JSON), `at`; indexes `history_key(key, id DESC)` and `history_at(at)`.
-- `changes` (v5 shape) — pending, approved, rejected and expired changes of the two-person rule (kinds `update`, `copy`, `flag`, `segment`): the proposed
-  action and payload, requester, approver, state, timestamps, `expires_at` and the expected version;
+- `changes` (v5 shape plus `segment_pins`) — pending, approved, rejected and expired changes of the two-person rule (kinds `update`, `copy`, `flag`, `segment`): the proposed
+  action and payload, requester, approver, state, timestamps, `expires_at`, the expected version and a digest of the rules of each segment it references;
   indexes `changes_status`, `changes_flag`, `changes_expiry`.
 
 Migration mechanism: `Database.MIGRATIONS` is an ordered array of SQL blocks; on open, `#migrate()`
@@ -208,12 +208,15 @@ via SHA-256 + `timingSafeEqual` (`ApiKeyAuth.#secretsEqual`) so a match takes co
 regardless of which or whether a key matched. Roles: `read`, `write`, `readwrite` (default),
 enforced per-route (`ApiKeyAuth.require`). Environment scoping: a key's `envs` list (or `null` for
 all) is enforced on every route that names an environment, including what a flag's environment
-list reveals in list/get responses (`#visibleEnvs`); a scoped key additionally cannot `DELETE` a
-flag at all (checked explicitly in the delete handler, and again when approving a `delete` change).
+list reveals in list/get responses (`#visibleEnvs`), and in SQL on history, change requests, segment
+use, stats and metrics (a copy request is shown only when its source is in scope too). What applies to
+every environment is refused for a scoped key (`FlagsApi.#assertUnscoped`): creating, archiving,
+reshuffling or deleting a flag, changing its prerequisites, any segment write, and approving or
+rejecting such a change.
 Actor identity: a key in `ACTOR_KEYS` (the console) names the person in `X-Actor`, and that name is
-accepted only with `X-Actor-Signature` — HMAC-SHA256 of `actor\nkeyId\ntimestamp` under the shared
-`ACTOR_SIGNING_KEY` (both-or-neither with `ACTOR_KEYS`), valid five minutes either way, compared in
-constant time (`ActorToken.verify`); a leaked console key alone therefore cannot act as anyone, let
+accepted only with `X-Actor-Signature` — HMAC-SHA256 over the service id, person, key id, time and role
+under the shared `ACTOR_SIGNING_KEY` (both-or-neither with `ACTOR_KEYS`), valid five minutes either way,
+compared in constant time (service-core `Actor`, checked before validation and idempotent replay); a leaked console key alone therefore cannot act as anyone, let
 alone as two people. Change approvals apply the change and record the decision in one transaction;
 stale requests are closed with a history row; deleting a flag closes its pending requests; decided
 requests are purged with the history after `HISTORY_RETENTION_DAYS`. No secret rotation support: rotating a key

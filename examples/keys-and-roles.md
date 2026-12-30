@@ -17,9 +17,9 @@ FLAGS_API_KEYS=console:3f9a…,shop-prod:71cc…:read:prod,shop-staging:b02e…:
 A scoped key:
 
 - evaluates and reads snapshots only for its environments (`403 FORBIDDEN` elsewhere);
-- sees only its environments inside flag objects and `GET /v1/environments`;
+- sees only its environments inside flag objects, `GET /v1/environments`, history, change requests, `usedBy` of segments, stats and metrics (a pending copy is listed only when its source is in scope too);
 - may edit states only in its environments;
-- cannot delete flags (deletion affects every environment).
+- cannot do what affects every environment (`403 FORBIDDEN`): create, archive, reshuffle or delete a flag, change its prerequisites, write segments, or approve or reject a change request of that kind. Descriptions and tags it may edit.
 
 Give each deployed application a read key for exactly its environment. A leaked production key then reveals production rules only, and cannot change anything.
 

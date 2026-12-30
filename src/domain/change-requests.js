@@ -12,6 +12,7 @@ import { FlagService } from './flag-service.js';
  * @property {'update'|'copy'|'flag'|'segment'} kind
  * @property {string} payload        JSON: the env patch; for a copy `{ from, fromVersion, state }`, the source as it was when requested; for a segment `{ rules }`.
  * @property {number} base_updated   version of the environment state (or segment) when the change was requested (any change bumps it).
+ * @property {string} segment_pins    JSON `{ segment: digest }`: what the segments its rules reference matched when the change was requested.
  * @property {'pending'|'approved'|'rejected'|'expired'} status
  * @property {string} requested_by
  * @property {number} requested_at
@@ -23,13 +24,17 @@ import { FlagService } from './flag-service.js';
 
 /**
  * Two-person rule for protected environments (PROTECTED_ENVS): a change there is stored as a
- * request; a different actor approves (applies) or rejects it. A request whose environment changed
- * meanwhile is stale and must be made again, so nobody approves something they did not see. A
+ * request; a different actor approves (applies) or rejects it. A request whose environment, or a
+ * segment its rules reference, changed meanwhile is stale and must be made again, so nobody approves
+ * something they did not see: an unreferenced segment changes without review, and stays unreferenced
+ * until the request that names it is approved. A
  * request nobody decides within `APPROVAL_TTL_HOURS` expires: approving stale permissions days
  * later is exactly what the rule exists to prevent.
  */
 export class ChangeRequests {
   static DEFAULT_TTL_MS = 72 * 3_600_000;
+  /** What a reader limited to some environments sees; a copy carries the source's state, so both ends must be in scope. */
+  static #IN_SCOPE = `env IN (SELECT value FROM json_each(?)) AND NOT (kind = 'copy' AND json_extract(payload, '$.from') NOT IN (SELECT value FROM json_each(?)))`;
 
   /**
    * @param {object} deps
@@ -46,10 +51,11 @@ export class ChangeRequests {
     this.protectedEnvs = protectedEnvs;
     this.ttlMs = ttlMs;
     this.stmt = {
-      insert: db.prepare('INSERT INTO changes (id, flag_key, env, kind, payload, base_updated, status, requested_by, requested_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, \'pending\', ?, ?, ?)'),
+      insert: db.prepare('INSERT INTO changes (id, flag_key, env, kind, payload, base_updated, segment_pins, status, requested_by, requested_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, \'pending\', ?, ?, ?)'),
       get: db.prepare('SELECT * FROM changes WHERE id = ?'),
       decide: db.prepare('UPDATE changes SET status = ?, decided_by = ?, decided_at = ?, note = ? WHERE id = ? AND status = \'pending\''),
       pendingCount: db.prepare('SELECT COUNT(*) AS n FROM changes WHERE status = \'pending\''),
+      pendingCountIn: db.prepare(`SELECT COUNT(*) AS n FROM changes WHERE status = 'pending' AND ${ChangeRequests.#IN_SCOPE}`),
       pendingFor: db.prepare('SELECT * FROM changes WHERE flag_key = ? AND status = \'pending\''),
       // Rows from before the column have no expires_at: they lapse ttl after their request time.
       lapsed: db.prepare('SELECT * FROM changes WHERE status = \'pending\' AND COALESCE(expires_at, requested_at + ?) <= ?'),
@@ -105,7 +111,7 @@ export class ChangeRequests {
     }
     const id = Ids.create('chg', now);
     this.db.transaction(() => {
-      this.stmt.insert.run(id, key, env, kind, JSON.stringify(payload), Number(row.version), actor, now, now + this.ttlMs);
+      this.stmt.insert.run(id, key, env, kind, JSON.stringify(payload), Number(row.version), JSON.stringify(this.#pins(payload)), actor, now, now + this.ttlMs);
       this.service.history.record({ key, env, action: 'change.requested', actor, before: FlagService.state(row), after: { change: id, kind, ...payload } }, now);
     });
     return this.get(id);
@@ -125,10 +131,20 @@ export class ChangeRequests {
     const rules = segments.check.segmentRules(payload.rules);
     const id = Ids.create('chg', now);
     this.db.transaction(() => {
-      this.stmt.insert.run(id, key, env, 'segment', JSON.stringify({ rules }), Number(seg.version), actor, now, now + this.ttlMs);
+      this.stmt.insert.run(id, key, env, 'segment', JSON.stringify({ rules }), Number(seg.version), '{}', actor, now, now + this.ttlMs);
       this.service.history.record({ key: `segment:${key}`, env, action: 'change.requested', actor, before: { rules: JSON.parse(seg.rules) }, after: { change: id, kind: 'segment', rules } }, now);
     });
     return this.get(id);
+  }
+
+  /**
+   * The segments an environment change's rules reference, each with a digest of what it matches now.
+   * @param {Record<string, any>} payload @returns {Record<string, string|null>}
+   */
+  #pins(payload) {
+    const rules = /** @type {{ segment?: string }[]} */ (payload.rules ?? payload.state?.rules ?? []);
+    const keys = new Set(rules.flatMap((r) => (r.segment === undefined ? [] : [r.segment])));
+    return Object.fromEntries([...keys].map((key) => [key, this.#segments().digest(key)]));
   }
 
   #segments() {
@@ -163,8 +179,10 @@ export class ChangeRequests {
     // is not what the approver sees.
     const currentVersion = c.kind === 'segment' ? Number(this.#segments().get(c.flag_key).version) : Number(this.service.envState(c.flag_key, c.env).version);
     const sourceMoved = c.kind === 'copy' && Number(this.service.envState(c.flag_key, payload.from).version) !== payload.fromVersion;
-    if (currentVersion !== c.base_updated || sourceMoved) {
-      const what = c.kind === 'segment' ? 'segment' : `${sourceMoved ? 'source ' : ''}environment`;
+    const pins = JSON.parse(c.segment_pins);
+    const moved = c.kind === 'segment' || c.kind === 'flag' ? undefined : Object.entries(this.#pins(payload)).find(([key, digest]) => digest === null || digest !== pins[key]);
+    if (currentVersion !== c.base_updated || sourceMoved || moved) {
+      const what = c.kind === 'segment' ? 'segment' : moved ? `segment "${moved[0]}"` : `${sourceMoved ? 'source ' : ''}environment`;
       const note = `stale: the ${what} changed after the request`;
       this.db.transaction(() => {
         this.stmt.decide.run('rejected', actor, now, note, id);
@@ -240,12 +258,16 @@ export class ChangeRequests {
     /** @type {(string|number)[]} */ const args = [];
     if (q.status) { where.push('status = ?'); args.push(q.status); }
     if (q.key) { where.push('flag_key = ?'); args.push(q.key); }
-    if (q.envs) { where.push(`env IN (${q.envs.map(() => '?').join(', ') || 'NULL'})`); args.push(...q.envs); }
+    if (q.envs) { where.push(ChangeRequests.#IN_SCOPE); args.push(JSON.stringify(q.envs), JSON.stringify(q.envs)); }
     if (q.before) { where.push('id < ?'); args.push(q.before); }
     return /** @type {ChangeRow[]} */ (this.db.prepare(`SELECT * FROM changes ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`).all(...args, q.limit));
   }
 
-  pendingCount() { return Number(/** @type {{ n: number }} */ (this.stmt.pendingCount.get()).n); }
+  /** @param {string[]|null} [envs] Count only what a reader of these environments sees; null = all. */
+  pendingCount(envs = null) {
+    const scope = JSON.stringify(envs);
+    return Number(/** @type {{ n: number }} */ (envs ? this.stmt.pendingCountIn.get(scope, scope) : this.stmt.pendingCount.get()).n);
+  }
 
   /** A pending, unexpired request; a lapsed one is closed here and refused. @param {string} id @param {number} now */
   #pending(id, now) {

@@ -44,8 +44,13 @@ export class Views {
     return { id: c.id, key: c.flag_key, env: c.env, kind: c.kind, payload: JSON.parse(c.payload), status: c.status, requestedBy: c.requested_by, requestedAt: Views.iso(c.requested_at), expiresAt: Views.iso(expiresAt), decidedBy: c.decided_by, decidedAt: c.decided_at === null ? null : Views.iso(c.decided_at), note: c.note };
   }
 
-  /** @param {HistoryRow} h */
-  static history(h) {
-    return { seq: Number(h.id), key: h.key, env: h.env, action: h.action, actor: h.actor, before: h.before === null ? null : JSON.parse(h.before), after: h.after === null ? null : JSON.parse(h.after), at: Views.iso(h.at) };
+  /** @param {HistoryRow} h @param {string[]|null} [envs] The environments the reader may see; null = all. */
+  static history(h, envs = null) {
+    const after = h.after === null ? null : JSON.parse(h.after);
+    if (envs && Array.isArray(after?.enabledIn)) {
+      after.enabledIn = after.enabledIn.filter((/** @type {string} */ e) => envs.includes(e));
+      after.enabled = after.enabledIn.length > 0;
+    }
+    return { seq: Number(h.id), key: h.key, env: h.env, action: h.action, actor: h.actor, before: h.before === null ? null : JSON.parse(h.before), after, at: Views.iso(h.at) };
   }
 }

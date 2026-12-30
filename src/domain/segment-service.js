@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Cursor, Page } from '@atc-web/atc-service-core/pagination';
 import { FlagError } from './errors.js';
 import { FlagService } from './flag-service.js';
@@ -123,9 +124,19 @@ export class SegmentService {
     return Page.of(rows, limit, (last) => ({ key: last.key }));
   }
 
-  /** Flags whose rules reference the segment, in any environment. @param {string} key */
-  usedBy(key) {
-    return this.flags.referencing(key);
+  /**
+   * Digest of what a segment matches now; null when it does not exist. By content, not version: a
+   * segment that is deleted and created again starts at version 1 once more.
+   * @param {string} key @returns {string|null}
+   */
+  digest(key) {
+    const row = this.segments.get(key);
+    return row ? createHash('sha256').update(row.rules).digest('hex') : null;
+  }
+
+  /** Flags whose rules reference the segment, in any environment or in those given. @param {string} key @param {string[]|null} [envs] */
+  usedBy(key, envs = null) {
+    return this.flags.referencing(key, envs);
   }
 
   /** A segment is shared by every environment: its change invalidates every cached rule set. */

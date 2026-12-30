@@ -1,13 +1,13 @@
 import { readFileSync } from 'node:fs';
 import rateLimit from '@fastify/rate-limit';
 import Fastify from 'fastify';
+import { Actor } from '@atc-web/atc-service-core/actor';
 import { AuditClient, AuditMetrics } from '@atc-web/atc-service-core/audit';
 import { createErrorHandler, registerInfo, registerOpenApi, registerProbes, registerRequestContext, requestOptions } from '@atc-web/atc-service-core/fastify';
 import { Idempotency } from '@atc-web/atc-service-core/idempotency';
 import { Cursor, Page } from '@atc-web/atc-service-core/pagination';
 import { Ids } from '@atc-web/atc-service-core/ids';
 import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
-import { ActorToken } from '../domain/actor-token.js';
 import { FlagError } from '../domain/errors.js';
 import { ApiKeyAuth } from './api-key-auth.js';
 import { ChangeRequests } from '../domain/change-requests.js';
@@ -53,6 +53,7 @@ export class FlagsApi {
     this.version = version;
     this.logger = logger;
     this.auth = new ApiKeyAuth(config.apiKeys);
+    this.actor = new Actor({ service: 'atc-flags', actors: config.actors });
     this.changes = new ChangeRequests({ db, service, segments: segmentService, protectedEnvs: config.protectedEnvs, ttlMs: config.approvalTtlHours * 3_600_000 });
   }
 
@@ -68,7 +69,7 @@ export class FlagsApi {
     registerRequestContext(app, { trustProxyHops: config.trustProxyHops });
     app.decorateRequest('apiKey', /** @type {any} */ (null));
     app.setErrorHandler(createErrorHandler(FlagError));
-    app.addHook('onSend', AuditClient.hook(this.audit));
+    app.addHook('onSend', this.actor.auditHook(this.audit));
     app.setNotFoundHandler((_request, reply) => {
       reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'route not found' } });
     });
@@ -101,9 +102,18 @@ export class FlagsApi {
     return scope ? this.config.environments.filter((e) => scope.includes(e)) : this.config.environments;
   }
 
+  /**
+   * Refuse an environment-scoped key what applies to every environment.
+   * @param {FastifyRequest} request @param {string} what
+   */
+  static #assertUnscoped(request, what) {
+    if (request.apiKey.envs) throw new FlagError('FORBIDDEN', `an environment-scoped key cannot ${what}: it applies to every environment`);
+  }
+
   /** @param {FastifyInstance} api */
   async #registerV1(api) {
     api.addHook('onRequest', this.auth.hook);
+    api.addHook('onRequest', this.actor.hook);
     await api.register(rateLimit, {
       max: this.config.rateLimitMax,
       timeWindow: '1 minute',
@@ -116,18 +126,11 @@ export class FlagsApi {
     const write = { preValidation: ApiKeyAuth.require('write') };
     const key = (/** @type {FastifyRequest} */ r) => /** @type {{ key: string }} */ (r.params).key;
     const env = (/** @type {FastifyRequest} */ r) => { const e = /** @type {{ env: string }} */ (r.params).env; s.assertEnv(e); ApiKeyAuth.assertEnv(r.apiKey, e); return e; };
-    // A key in ACTOR_KEYS (the console) must name the person acting in X-Actor; the two-person rule compares
-    // people, so such a key without a name could request as the key and approve as a person. The name is
-    // trusted only with a signature under the shared ACTOR_SIGNING_KEY: the key alone cannot name anyone.
+    // A key in ACTOR_KEYS (the console) names the person acting and proves it; the two-person rule compares
+    // people. The person's own role counts when it was signed; the key's role otherwise.
     const identify = (/** @type {FastifyRequest} */ r) => {
-      if (!this.config.actorKeys.includes(r.apiKey.id)) return { actor: r.apiKey.id, role: /** @type {string} */ (r.apiKey.role) };
-      const named = r.headers['x-actor'];
-      if (typeof named !== 'string' || !/^[A-Za-z0-9._@-]{1,64}$/.test(named)) throw new FlagError('ACTOR_REQUIRED', 'this key is listed in ACTOR_KEYS and must send X-Actor (the person acting)');
-      const signature = r.headers[ActorToken.HEADER];
-      const claims = ActorToken.verify(/** @type {string} */ (this.config.actorSigningKey), Array.isArray(signature) ? signature[0] : signature, { actor: named, keyId: r.apiKey.id, now: Date.now() });
-      if (!claims) throw new FlagError('ACTOR_SIGNATURE_INVALID', 'X-Actor must be signed with the shared ACTOR_SIGNING_KEY (X-Actor-Signature: t=<ms>[,r=<role>],v1=<hmac>) and be no older than five minutes');
-      // The person's own role when the console signed it; the key's role otherwise.
-      return { actor: `${r.apiKey.id}/${named}`, role: claims.role ?? /** @type {string} */ (r.apiKey.role) };
+      const who = /** @type {{ keyId: string, person: string|null, role: string|null }} */ (this.actor.identify(r));
+      return { actor: who.person === null ? who.keyId : `${who.keyId}/${who.person}`, role: who.role ?? /** @type {string} */ (r.apiKey.role) };
     };
     const actor = (/** @type {FastifyRequest} */ r) => identify(r).actor;
     // Approving needs APPROVER_ROLE of both the key and, when signed, the person behind it: a console viewer
@@ -147,6 +150,7 @@ export class FlagsApi {
 
     // ---- flags
     api.post('/flags', { config: { idempotent: true, audit: AuditClient.route('atc-flags.flag.create', (_r, b) => ({ type: 'flag', id: b.flag.key })) }, ...write, schema: { body: Schemas.create } }, async (request, reply) => {
+      FlagsApi.#assertUnscoped(request, 'create flags');
       const row = s.create(/** @type {any} */ (request.body), actor(request));
       reply.header('location', `/v1/flags/${row.key}`);
       return reply.code(201).send({ flag: full(request, row.key) });
@@ -162,15 +166,15 @@ export class FlagsApi {
     api.get('/flags/:key', { ...read, schema: { params: Schemas.keyParams } }, async (request) => ({ flag: full(request, key(request)) }));
 
     // Archiving, reshuffling, prerequisites and deleting change every environment at once, so with PROTECTED_ENVS
-    // they are reviewed like a change to the first protected environment (the key must have access to it).
+    // they are reviewed like a change to the first protected environment. They need an unscoped key either way.
     const flagLevelRequest = (/** @type {FastifyRequest} */ r, /** @type {Record<string, unknown>} */ payload) => {
-      const e = this.config.protectedEnvs[0];
-      ApiKeyAuth.assertEnv(r.apiKey, e);
-      return this.changes.request(key(r), e, 'flag', payload, actor(r));
+      return this.changes.request(key(r), this.config.protectedEnvs[0], 'flag', payload, actor(r));
     };
     api.patch('/flags/:key', { config: { audit: AuditClient.route('atc-flags.flag.update', (r) => ({ type: 'flag', id: /** @type {any} */ (r.params).key }), (r) => ({ patch: r.body })) }, ...write, schema: { params: Schemas.keyParams, body: Schemas.patchFlag } }, async (request, reply) => {
       const patch = /** @type {{ archived?: boolean, reshuffle?: boolean, prerequisites?: unknown, description?: string, tags?: string[] }} */ (request.body);
-      if (this.config.protectedEnvs.length && (patch.archived !== undefined || patch.reshuffle || patch.prerequisites !== undefined)) {
+      const semantic = patch.archived !== undefined || patch.reshuffle !== undefined || patch.prerequisites !== undefined;
+      if (semantic) FlagsApi.#assertUnscoped(request, 'archive, reshuffle or change the prerequisites of a flag');
+      if (this.config.protectedEnvs.length && semantic) {
         // Only the reviewed fields travel in the request; silently dropping a description or tags sent with them would lose them.
         if (patch.description !== undefined || patch.tags !== undefined) throw new FlagError('INVALID_VALUE', 'archived, reshuffle and prerequisites are reviewed in PROTECTED_ENVS; send description and tags in a separate request', { where: 'body' });
         return reply.code(202).send({ change: changeView(flagLevelRequest(request, { archived: patch.archived, reshuffle: patch.reshuffle, prerequisites: patch.prerequisites })) });
@@ -180,7 +184,7 @@ export class FlagsApi {
     });
 
     api.delete('/flags/:key', { config: { audit: AuditClient.route('atc-flags.flag.delete', (r) => ({ type: 'flag', id: /** @type {any} */ (r.params).key })) }, ...write, schema: { params: Schemas.keyParams } }, async (request, reply) => {
-      if (request.apiKey.envs) throw new FlagError('FORBIDDEN', 'an environment-scoped key cannot delete flags');
+      FlagsApi.#assertUnscoped(request, 'delete flags');
       const k = key(request);
       if (this.config.protectedEnvs.length) {
         s.get(k);
@@ -196,10 +200,10 @@ export class FlagsApi {
 
     api.get('/flags/:key/history', { ...read, schema: { params: Schemas.keyParams, querystring: Schemas.historyQuery } }, async (request) => {
       s.get(key(request));
-      return this.#history(key(request), /** @type {any} */ (request.query));
+      return this.#history(request, key(request), /** @type {any} */ (request.query));
     });
 
-    api.get('/history', { ...read, schema: { querystring: Schemas.historyQuery } }, async (request) => this.#history(null, /** @type {any} */ (request.query)));
+    api.get('/history', { ...read, schema: { querystring: Schemas.historyQuery } }, async (request) => this.#history(request, null, /** @type {any} */ (request.query)));
 
     // ---- environment state
     api.get('/flags/:key/envs/:env', { ...read, schema: { params: Schemas.keyEnvParams } }, async (request) => ({ env: env(request), state: Views.env(s.envState(key(request), env(request))) }));
@@ -229,14 +233,13 @@ export class FlagsApi {
     });
     const change = (/** @type {FastifyRequest} */ r) => {
       const c = this.changes.get(/** @type {{ id: string }} */ (r.params).id);
+      if (c.kind === 'flag' || c.kind === 'segment') FlagsApi.#assertUnscoped(r, `decide a ${c.kind} change`);
       ApiKeyAuth.assertEnv(r.apiKey, c.env);
       if (c.kind === 'copy') ApiKeyAuth.assertEnv(r.apiKey, JSON.parse(c.payload).from); // the approver must be allowed to see the source too
       return c;
     };
     api.post('/changes/:id/approve', { config: { idempotent: true, audit: AuditClient.route('atc-flags.change.approve', (r) => ({ type: 'change', id: /** @type {any} */ (r.params).id })) }, ...write, schema: { params: Schemas.changeParams } }, async (request) => {
       const c = change(request);
-      // Approving a delete deletes the flag in every environment: the same rule as DELETE itself.
-      if (c.kind === 'flag' && request.apiKey.envs && JSON.parse(c.payload).delete) throw new FlagError('FORBIDDEN', 'an environment-scoped key cannot approve the deletion of a flag');
       const r = this.changes.approve(c.id, approver(request));
       return { change: changeView(r.change), env: c.env, state: r.state ? Views.env(r.state) : null };
     });
@@ -250,7 +253,7 @@ export class FlagsApi {
     // environment through the segment behind its rule. Unreferenced segments and descriptions change at once.
     const seg = this.segmentService;
     const segKey = (/** @type {FastifyRequest} */ r) => /** @type {{ key: string }} */ (r.params).key;
-    const segWrite = (/** @type {FastifyRequest} */ r) => { if (r.apiKey.envs) throw new FlagError('FORBIDDEN', 'an environment-scoped key cannot change segments: they apply to every environment'); return actor(r); };
+    const segWrite = (/** @type {FastifyRequest} */ r) => { FlagsApi.#assertUnscoped(r, 'change segments'); return actor(r); };
     api.post('/segments', { config: { idempotent: true, audit: AuditClient.route('atc-flags.segment.create', (_r, b) => ({ type: 'segment', id: b.segment.key })) }, ...write, schema: { body: Schemas.createSegment } }, async (request, reply) => {
       const row = seg.create(/** @type {any} */ (request.body), segWrite(request));
       reply.header('location', `/v1/segments/${row.key}`);
@@ -259,9 +262,9 @@ export class FlagsApi {
     api.get('/segments', { ...read, schema: { querystring: Schemas.segmentsQuery } }, async (request) => {
       const q = /** @type {{ q?: string, limit?: string, cursor?: string }} */ (request.query);
       const { items, nextCursor } = seg.list({ q: q.q }, { limit: q.limit ? Number(q.limit) : 50, cursor: q.cursor });
-      return { items: items.map((row) => Views.segment(row, seg.usedBy(row.key))), nextCursor };
+      return { items: items.map((row) => Views.segment(row, seg.usedBy(row.key, request.apiKey.envs ?? null))), nextCursor };
     });
-    api.get('/segments/:key', { ...read, schema: { params: Schemas.keyParams } }, async (request) => ({ segment: Views.segment(seg.get(segKey(request)), seg.usedBy(segKey(request))) }));
+    api.get('/segments/:key', { ...read, schema: { params: Schemas.keyParams } }, async (request) => ({ segment: Views.segment(seg.get(segKey(request)), seg.usedBy(segKey(request), request.apiKey.envs ?? null)) }));
     api.patch('/segments/:key', { config: { audit: AuditClient.route('atc-flags.segment.update', (r) => ({ type: 'segment', id: /** @type {any} */ (r.params).key }), (r) => ({ patch: r.body })) }, ...write, schema: { params: Schemas.keyParams, body: Schemas.patchSegment } }, async (request, reply) => {
       const patch = /** @type {{ description?: string, rules?: unknown }} */ (request.body);
       const who = segWrite(request);
@@ -315,7 +318,7 @@ export class FlagsApi {
       return {
         flags: { total: c.total, archived: c.archived, stale: s.staleKeys().size },
         segments: this.segmentService.segments.count(),
-        changes: { pending: this.changes.pendingCount() },
+        changes: { pending: this.changes.pendingCount(request.apiKey.envs ?? null) },
         environments: visible.map((e) => ({ env: e, version: this.flags.version(e), enabled: c.byEnv.find((x) => x.env === e)?.enabled ?? 0, evaluations: s.evaluationTotal(e) })),
       };
     });
@@ -339,15 +342,17 @@ export class FlagsApi {
   }
 
   /**
+   * @param {FastifyRequest} request
    * @param {string|null} key
    * @param {{ limit?: string, cursor?: string }} q
    */
-  #history(key, q) {
+  #history(request, key, q) {
+    const envs = request.apiKey.envs ?? null;
     const limit = q.limit ? Number(q.limit) : 50;
     const beforeId = q.cursor ? Cursor.decode(q.cursor, FlagsApi.#isHistoryCursor).seq : undefined;
-    const rows = this.history.list(key, { limit: limit + 1, beforeId });
+    const rows = this.history.list(key, { limit: limit + 1, beforeId, envs });
     const { items, nextCursor } = Page.of(rows, limit, (last) => ({ seq: last.id }));
-    return { items: items.map(Views.history), nextCursor };
+    return { items: items.map((h) => Views.history(h, envs)), nextCursor };
   }
 
   static #CHANGE_ID = new RegExp(Ids.pattern('chg'));
@@ -373,8 +378,9 @@ export class FlagsApi {
   /** @param {FastifyInstance} ops */
   #registerMetrics(ops) {
     ops.addHook('onRequest', this.auth.hook);
-    ops.get('/metrics', { logLevel: 'warn', preValidation: ApiKeyAuth.require('read') }, async (_request, reply) => {
+    ops.get('/metrics', { logLevel: 'warn', preValidation: ApiKeyAuth.require('read') }, async (request, reply) => {
       const c = this.flags.counts();
+      const envs = this.#visibleEnvs(request);
       reply.type('text/plain; version=0.0.4; charset=utf-8');
       return [
         '# HELP flags_total Flags, by archive state.',
@@ -389,16 +395,16 @@ export class FlagsApi {
         `flags_segments_total ${this.segmentService.segments.count()}`,
         '# HELP flags_changes_pending Change requests waiting for approval.',
         '# TYPE flags_changes_pending gauge',
-        `flags_changes_pending ${this.changes.pendingCount()}`,
+        `flags_changes_pending ${this.changes.pendingCount(request.apiKey.envs ?? null)}`,
         '# HELP flags_enabled Enabled flags per environment.',
         '# TYPE flags_enabled gauge',
-        ...c.byEnv.map((e) => `flags_enabled{env="${e.env}"} ${e.enabled}`),
+        ...c.byEnv.filter((e) => envs.includes(e.env)).map((e) => `flags_enabled{env="${e.env}"} ${e.enabled}`),
         '# HELP flags_env_version Change counter per environment.',
         '# TYPE flags_env_version gauge',
-        ...this.config.environments.map((e) => `flags_env_version{env="${e}"} ${this.flags.version(e)}`),
+        ...envs.map((e) => `flags_env_version{env="${e}"} ${this.flags.version(e)}`),
         '# HELP flags_evaluations_total Evaluation requests over the lifetime of the database, per environment.',
         '# TYPE flags_evaluations_total counter',
-        ...this.config.environments.map((e) => `flags_evaluations_total{env="${e}"} ${this.service.evaluationTotal(e)}`),
+        ...envs.map((e) => `flags_evaluations_total{env="${e}"} ${this.service.evaluationTotal(e)}`),
         ...AuditMetrics.lines(this.audit),
         ...(this.publisher?.metricLines() ?? []),
         '# HELP flags_process_uptime_seconds Process uptime.',

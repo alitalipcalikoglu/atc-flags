@@ -27,6 +27,8 @@ Across all flags, newest first:
 fcurl "$FLAGS/v1/history?limit=50"
 ```
 
+A key scoped to some environments gets the rows of those environments and the ones that belong to none (`env: null`), in both lists. A copy request (`change.requested` of kind `copy`) holds the source's state and is left out unless the source is in scope too.
+
 ## Answering "what changed at 12:00?"
 
 History plus the environment version: every entry bumps the environment counter, and applications log `X-Flags-Version` with their evaluations. Match the version an application saw with the entries before it.

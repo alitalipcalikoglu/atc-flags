@@ -10,7 +10,7 @@ class V3Database extends Database {
   static MIGRATIONS = Database.MIGRATIONS.slice(0, 3);
 }
 
-test('migrations 4 and 5: an existing database gains the new columns and tables; old rows read back with defaults', () => {
+test('migrations 4 to 6: an existing database gains the new columns and tables; old rows read back with defaults', () => {
   const dir = mkdtempSync(join(tmpdir(), 'flags-mig4-'));
   const path = join(dir, 'flags.db');
   try {
@@ -23,7 +23,7 @@ test('migrations 4 and 5: an existing database gains the new columns and tables;
     old.close();
 
     const db = new Database(path);
-    assert.equal(db.schemaVersion, 5);
+    assert.equal(db.schemaVersion, 6);
     const flag = /** @type {any} */ (db.prepare('SELECT prerequisites FROM flags WHERE key = ?').get('legacy'));
     assert.equal(flag.prerequisites, '[]');
     const env = /** @type {any} */ (db.prepare('SELECT variations FROM flag_envs WHERE key = ?').get('legacy'));

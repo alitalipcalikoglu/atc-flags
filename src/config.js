@@ -1,5 +1,5 @@
 import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
-import { ConfigError, EnvReader, parseApiKeys, parseAudit, parseTrustProxyHops } from '@atc-web/atc-service-core/config';
+import { ConfigError, EnvReader, parseActors, parseApiKeys, parseAudit, parseTrustProxyHops } from '@atc-web/atc-service-core/config';
 import { EventPublisher } from './events/event-publisher.js';
 
 /** @typedef {import('./types.js').ApiKey} ApiKey */
@@ -31,8 +31,7 @@ export class Config {
     this.historyRetentionDays = v.historyRetentionDays;
     this.maxValueBytes = v.maxValueBytes;
     this.protectedEnvs = v.protectedEnvs;
-    this.actorKeys = v.actorKeys;
-    this.actorSigningKey = v.actorSigningKey;
+    this.actors = v.actors;
     this.approvalTtlHours = v.approvalTtlHours;
     this.approverRole = v.approverRole;
     this.staleAfterDays = v.staleAfterDays;
@@ -66,10 +65,7 @@ export class Config {
     if (Boolean(certPath) !== Boolean(keyPath)) throw new ConfigError('TLS_CERT_PATH and TLS_KEY_PATH must be set together');
 
     const environments = Config.#parseEnvironments(r.optional('FLAGS_ENVIRONMENTS') || 'dev,staging,prod');
-    const actorKeys = r.list('ACTOR_KEYS');
-    const actorSigningKey = r.optional('ACTOR_SIGNING_KEY');
-    if (Boolean(actorKeys.length) !== Boolean(actorSigningKey)) throw new ConfigError('ACTOR_KEYS and ACTOR_SIGNING_KEY must be set together: a named actor is only trusted when its signature verifies');
-    if (actorSigningKey && actorSigningKey.length < Config.MIN_SECRET_LENGTH) throw new ConfigError(`ACTOR_SIGNING_KEY must be at least ${Config.MIN_SECRET_LENGTH} characters`);
+    const apiKeys = Config.#parseApiKeys(r.required('FLAGS_API_KEYS'), environments);
 
     return new Config({
       port: r.port('PORT', 3007),
@@ -83,14 +79,13 @@ export class Config {
       bodyLimit: r.integer('BODY_LIMIT', 65_536, { min: 1_024 }),
       dbPath: r.optional('DB_PATH') || './data/flags.db',
       dbBackupDir: r.optional('DB_BACKUP_DIR') || undefined,
-      apiKeys: Config.#parseApiKeys(r.required('FLAGS_API_KEYS'), environments),
+      apiKeys,
       environments,
       rateLimitMax: r.integer('RATE_LIMIT_MAX', 1_200, { min: 1 }),
       historyRetentionDays: r.integer('HISTORY_RETENTION_DAYS', 365, { min: 1 }),
       maxValueBytes: r.integer('MAX_VALUE_BYTES', 16_384, { min: 64 }),
       protectedEnvs: Config.#subset(r.list('PROTECTED_ENVS'), environments, 'PROTECTED_ENVS'),
-      actorKeys,
-      actorSigningKey: actorSigningKey || null,
+      actors: parseActors(r, apiKeys),
       approvalTtlHours: r.integer('APPROVAL_TTL_HOURS', 72, { min: 1, max: 8_760 }),
       approverRole: Config.#parseRole(r.optional('APPROVER_ROLE') || 'admin'),
       staleAfterDays: r.integer('STALE_AFTER_DAYS', 30, { min: 1, max: 3_650 }),

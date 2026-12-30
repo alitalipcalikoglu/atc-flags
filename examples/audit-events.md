@@ -43,4 +43,6 @@ One event per completed write request, `outcome: "success"` for 2xx, `outcome: "
 }
 ```
 
+For a key listed in `ACTOR_KEYS` the actor is the proven person: `"actor": { "type": "admin", "id": "ada" }`, with the key id in `meta.via`.
+
 `meta` carries the request patch or a summary (counts) where useful; secrets never appear in it. Query the audit service by `source=atc-flags`, `actionPrefix=atc-flags.` or by target to reconstruct what happened to an entity.

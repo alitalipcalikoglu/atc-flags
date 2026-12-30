@@ -32,8 +32,7 @@
  * @property {number} historyRetentionDays
  * @property {number} maxValueBytes
  * @property {string[]} protectedEnvs  Environments where every change needs a second person's approval.
- * @property {string[]} actorKeys      Keys whose X-Actor header names the person acting (the console).
- * @property {string|null} actorSigningKey  Shared secret the X-Actor header must be signed with (`X-Actor-Signature`); set with ACTOR_KEYS.
+ * @property {{ keys: string[], signingKey: string|null }} actors  Keys that act for people (`ACTOR_KEYS`) and the secret their `X-Actor` is signed with (`ACTOR_SIGNING_KEY`).
  * @property {number} approvalTtlHours  Pending change requests expire after this many hours (`APPROVAL_TTL_HOURS`).
  * @property {KeyRole} approverRole     Role a key (and a signed actor) needs to approve a change (`APPROVER_ROLE`).
  * @property {number} staleAfterDays    A flag not evaluated, or fully on everywhere, for this long is stale (`STALE_AFTER_DAYS`).

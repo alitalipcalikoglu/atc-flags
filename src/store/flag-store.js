@@ -38,6 +38,7 @@ export class FlagStore {
       salts: db.prepare(`SELECT key, kind, rollout_salt, archived, prerequisites FROM flags`),
       dependents: db.prepare(`SELECT key FROM flags WHERE prerequisites LIKE ? ESCAPE '\\' ORDER BY key`),
       referencing: db.prepare(`SELECT DISTINCT key FROM flag_envs WHERE rules LIKE ? ESCAPE '\\' ORDER BY key`),
+      referencingIn: db.prepare(`SELECT DISTINCT key FROM flag_envs WHERE rules LIKE ? ESCAPE '\\' AND env IN (SELECT value FROM json_each(?)) ORDER BY key`),
       markEvaluated: db.prepare(`INSERT INTO flag_evals (key, last_at) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET last_at = MAX(last_at, excluded.last_at)`),
       staleKeys: db.prepare(`SELECT key FROM flags WHERE ${FlagStore.STALE_WHERE} ORDER BY key`),
     };
@@ -136,9 +137,10 @@ export class FlagStore {
     return /** @type {{ key: string }[]} */ (this.stmt.dependents.all(FlagStore.#likeJson('flagKey', key))).map((r) => r.key);
   }
 
-  /** Flags whose rules (in any environment) reference the segment. @param {string} segment @returns {string[]} */
-  referencing(segment) {
-    return /** @type {{ key: string }[]} */ (this.stmt.referencing.all(FlagStore.#likeJson('segment', segment))).map((r) => r.key);
+  /** Flags whose rules reference the segment, in any environment or in those given. @param {string} segment @param {string[]|null} [envs] @returns {string[]} */
+  referencing(segment, envs = null) {
+    const like = FlagStore.#likeJson('segment', segment);
+    return /** @type {{ key: string }[]} */ (envs ? this.stmt.referencingIn.all(like, JSON.stringify(envs)) : this.stmt.referencing.all(like)).map((r) => r.key);
   }
 
   /** Record that a flag was evaluated at `at` (kept as the latest time seen). @param {string} key @param {number} at */

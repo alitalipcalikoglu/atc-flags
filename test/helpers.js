@@ -1,6 +1,6 @@
+import { ActorToken } from '@atc-web/atc-service-core/actor';
 import { readServiceVersion } from '@atc-web/atc-service-core/fastify';
 import { Config } from '../src/config.js';
-import { ActorToken } from '../src/domain/actor-token.js';
 import { Database } from '../src/db.js';
 import { FlagService } from '../src/domain/flag-service.js';
 import { ValueCheck } from '../src/domain/value-check.js';
@@ -70,5 +70,5 @@ export const ACTOR_SIGNING_KEY = 's'.repeat(64);
  * @param {string} person @param {string} [keyId] @param {number} [at] @param {string} [role]
  */
 export function actorHeaders(person, keyId = 'console', at = Date.now(), role = undefined) {
-  return { 'x-actor': person, 'x-actor-signature': ActorToken.sign(ACTOR_SIGNING_KEY, { actor: person, keyId, at, role }) };
+  return ActorToken.headers(ACTOR_SIGNING_KEY, { actor: person, keyId, audience: 'atc-flags', at, role });
 }

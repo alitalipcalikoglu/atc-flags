@@ -58,7 +58,7 @@ A segment's rules decide who every referencing rule targets, protected environme
 { "change": { "id": "chg_…", "kind": "segment", "key": "beta-testers", "env": "prod", "payload": { "rules": [ … ] }, "status": "pending", "requestedBy": "console/ada", "expiresAt": "…" } }
 ```
 
-A second person with `APPROVER_ROLE` approves it (`POST /v1/changes/:id/approve`, `state` is `null` in the answer); any edit of the segment in between makes the request stale. A body that mixes `description` into such a change is refused (`400`): send the description on its own, it applies at once. Segments nobody references change at once too, and `POST /v1/segments` is never reviewed (a new segment targets nothing until a rule names it, and that rule is the reviewed change). Everything is in history (`GET /v1/history`, keys `segment:<key>`, actions `segment.create|update|delete`, `change.requested|rejected|expired`) and in the audit log (`atc-flags.segment.*`).
+A second person with `APPROVER_ROLE` approves it (`POST /v1/changes/:id/approve`, `state` is `null` in the answer); any edit of the segment in between makes the request stale. A body that mixes `description` into such a change is refused (`400`): send the description on its own, it applies at once. Segments nobody references change at once too (a pending request whose rules name the segment is then stale: `409 CHANGE_STALE`, request it again), and `POST /v1/segments` is never reviewed (a new segment targets nothing until a rule names it, and that rule is the reviewed change). Everything is in history (`GET /v1/history`, keys `segment:<key>`, actions `segment.create|update|delete`, `change.requested|rejected|expired`) and in the audit log (`atc-flags.segment.*`).
 
 ## Deleting
 

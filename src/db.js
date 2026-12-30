@@ -168,5 +168,9 @@ export class Database extends CoreDatabase {
     CREATE INDEX changes_flag ON changes (flag_key, requested_at DESC);
     CREATE INDEX changes_expiry ON changes (status, expires_at);
     `,
+    `
+    -- Digest of each segment's rules a pending change references, as they were when it was requested.
+    ALTER TABLE changes ADD COLUMN segment_pins TEXT NOT NULL DEFAULT '{}';
+    `,
   ];
 }

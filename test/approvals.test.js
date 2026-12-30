@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { ActorToken } from '@atc-web/atc-service-core/actor';
 import { ACTOR_SIGNING_KEY, RW_KEY, WRITE_KEY, actorHeaders, bearer, buildApp } from './helpers.js';
 
 test('two-person rule: prod changes wait for another person; self-approval, stale and closed requests are refused', async (t) => {
@@ -125,7 +126,7 @@ test('signed actor: X-Actor is trusted only with a fresh signature under ACTOR_S
   const body = { key: 'sig.test', kind: 'boolean' };
   const post = (/** @type {Record<string, string>} */ headers) => app.inject({ method: 'POST', url: '/v1/flags', payload: body, headers: { ...bearer(RW_KEY), ...headers } });
   let res = await post({ 'x-actor': 'ada' });
-  assert.deepEqual([res.statusCode, res.json().error.code], [403, 'ACTOR_SIGNATURE_INVALID'], 'the key alone cannot name a person');
+  assert.deepEqual([res.statusCode, res.json().error.code], [400, 'ACTOR_REQUIRED'], 'the key alone cannot name a person');
   res = await post({ 'x-actor': 'ada', 'x-actor-signature': 't=1,v1=' + 'a'.repeat(64) });
   assert.equal(res.json().error.code, 'ACTOR_SIGNATURE_INVALID', 'forged');
   res = await post(actorHeaders('ada', 'console', Date.now() - 6 * 60_000));
@@ -135,6 +136,8 @@ test('signed actor: X-Actor is trusted only with a fresh signature under ACTOR_S
   assert.equal(res.json().error.code, 'ACTOR_SIGNATURE_INVALID', 'a signature names one person; it cannot be reused for another');
   res = await post({ 'x-actor': 'ada', 'x-actor-signature': actorHeaders('ada', 'deployer')['x-actor-signature'] });
   assert.equal(res.json().error.code, 'ACTOR_SIGNATURE_INVALID', 'bound to the key id too');
+  res = await post({ ...ActorToken.headers(ACTOR_SIGNING_KEY, { actor: 'ada', keyId: 'console', audience: 'atc-content' }) });
+  assert.equal(res.json().error.code, 'ACTOR_SIGNATURE_INVALID', 'made for another service');
   res = await post(actorHeaders('ada'));
   assert.equal(res.statusCode, 201, res.body);
   assert.equal((await app.inject({ method: 'GET', url: '/v1/flags/sig.test/history', headers: bearer(RW_KEY) })).json().items[0].actor, 'console/ada');
