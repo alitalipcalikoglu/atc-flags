@@ -108,6 +108,8 @@ Scenario walkthroughs for every feature live in [examples/](examples/README.md).
 
 All settings come from environment variables and are validated at startup. See [.env.example](.env.example). Required: `FLAGS_API_KEYS`.
 
+`TRUST_PROXY_HOPS` (default `0`) is the number of reverse proxies in front of this service that append to `X-Forwarded-For`; the client address is the entry the outermost of them added, and the socket's own address when the header has fewer entries. Behind atc-gateway that is `1` plus the gateway's own `TRUST_PROXY_HOPS`. The former `TRUST_PROXY` is refused at startup.
+
 Approvals: `APPROVAL_TTL_HOURS` (default `72`) is how long a pending change request waits for a decision before it expires (status `expired`, swept every minute and checked at decision time); `APPROVER_ROLE` (default `admin`, one of `read`, `write`, `readwrite`, `admin`) is the role a key, and a console-signed person, needs to approve. `STALE_AFTER_DAYS` (default `30`) is the window after which an un-evaluated or fully-on flag is reported stale.
 
 Shutdown budget: `AUDIT_DRAIN_MS` (default `5000`; `30s` and the other duration forms are accepted) is how long the audit backlog may keep being delivered after SIGTERM. The force-exit budget is `WEBHOOK_OUT_TIMEOUT_MS` (5 000 when events are off) + `AUDIT_DRAIN_MS` + 5 000 = 15 000 ms by default; PM2's `kill_timeout` in `ecosystem.config.cjs` is 20 000 ms and must stay above it. See [docs/READINESS.md](docs/READINESS.md).
@@ -168,7 +170,7 @@ correct data but disagree with each other on stats — this topology is not test
 ## Observability
 
 Requests are logged with `reqId` (accepts or generates `X-Request-Id`) and `traceId`/`spanId` (a
-trusted inbound `traceparent`, gated on `TRUST_PROXY`, continues the caller's trace with a fresh
+trusted inbound `traceparent`, gated on `TRUST_PROXY_HOPS`, continues the caller's trace with a fresh
 span-id for this hop; see [OBSERVABILITY.md](../atc-stack/docs/OBSERVABILITY.md)). `/health` is a static check; `/ready` pings the database, cached for
 10s, and never mutates state. See [docs/READINESS.md](docs/READINESS.md) for the full contract.
 
