@@ -31,7 +31,13 @@ flags_process_uptime_seconds 86400
 
 Required: `FLAGS_API_KEYS`. `FLAGS_ENVIRONMENTS` defaults to `dev,staging,prod`. Full list: [.env.example](../.env.example).
 
-Adding an environment later: append it to `FLAGS_ENVIRONMENTS` and restart. Existing flags have no state there yet; `GET /v1/flags/:key/envs/<new>` answers `404` until each flag is copied into it (`POST …/envs/staging/copy {"to":"<new>"}`). Removing an environment from the list hides it; its rows stay in the database.
+Adding an environment later: append it to `FLAGS_ENVIRONMENTS` and restart. At that start every existing flag gets a state there: disabled, with the defaults of its kind (`false`, `""`, `0` or `null`; not the values it has elsewhere), recorded in the history as `env.create` by `system`, and the log says how many. Then bring over what you want:
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $KEY" -H 'content-type: application/json' $FLAGS/v1/flags/checkout.new/envs/staging/copy -d '{"to":"preview"}'
+```
+
+Until it is copied or changed, evaluation there answers the default with reason `disabled`. API keys with an environment scope need the new name in their list to see it. Removing an environment from the list hides it; its states stay in the database and are back, as they were, when it is added again (flags created meanwhile get a disabled state).
 
 ## Process manager
 

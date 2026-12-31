@@ -27,6 +27,7 @@ export class FlagStore {
       deleteFlag: db.prepare(`DELETE FROM flags WHERE key = ?`),
       insertEnv: db.prepare(`INSERT INTO flag_envs (${E}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`),
       env: db.prepare(`SELECT ${E} FROM flag_envs WHERE key = ? AND env = ?`),
+      withoutEnv: db.prepare(`SELECT ${F} FROM flags WHERE key NOT IN (SELECT key FROM flag_envs WHERE env = ?) ORDER BY key`),
       envsOf: db.prepare(`SELECT ${E} FROM flag_envs WHERE key = ? ORDER BY env`),
       envsIn: db.prepare(`SELECT ${E} FROM flag_envs WHERE env = ?`),
       updateEnv: db.prepare(`UPDATE flag_envs SET enabled = ?, value = ?, off_value = ?, percentage = ?, rules = ?, variations = ?, version = version + 1, updated_by = ?, updated_at = ? WHERE key = ? AND env = ?`),
@@ -78,6 +79,11 @@ export class FlagStore {
   /** @param {string} key @param {string} env */
   env(key, env) {
     return /** @type {EnvRow|undefined} */ (this.stmt.env.get(key, env));
+  }
+
+  /** Flags that have no state in an environment yet. @param {string} env @returns {FlagRow[]} */
+  withoutEnv(env) {
+    return /** @type {FlagRow[]} */ (this.stmt.withoutEnv.all(env));
   }
 
   /** @param {string} key */

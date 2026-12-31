@@ -36,7 +36,7 @@ npm run typecheck
 
 ## Model
 
-- **A flag** has a `key` (`checkout.new`), a `kind` (`boolean`, `string`, `number`, `json`), description, tags, and an `archived` bit. Creating a flag creates a **disabled** state in every environment.
+- **A flag** has a `key` (`checkout.new`), a `kind` (`boolean`, `string`, `number`, `json`), description, tags, and an `archived` bit. Creating a flag creates a **disabled** state in every environment; an environment added to `FLAGS_ENVIRONMENTS` later gets one for every flag at the next start.
 - **A state** (per environment): `enabled`, `value`, `offValue`, `percentage` (0–100), `rules`. Served value: disabled → `offValue`; first matching rule → its value; inside the rollout → `value`; otherwise `offValue`.
 - **Rollout buckets** are `SHA-256(flagSalt:userId) mod 10000`: stable per user, raising the percentage never removes anyone, `reshuffle` draws new buckets.
 - **Rules** match `userIds`, `emails` (case-insensitive) and `attrs` (every listed attribute must match), in order; a rule may name a **segment** (`segment: beta-testers`), a shared audience defined once by match-only rules (`/v1/segments`), instead of or next to its own match.

@@ -59,6 +59,8 @@ export class Application {
     const api = new FlagsApi({ config, audit: this.audit, publisher: this.publisher, service: this.service, segmentService: this.segmentService, flags: this.flags, history: this.history, db: this.db, version: this.version });
     const app = await api.build();
     this.app = app;
+    const added = this.service.addMissingStates();
+    if (Object.keys(added).length > 0) app.log.info({ added }, 'flags got a disabled state in environments they had none in');
     this.maintenance = new Maintenance({ history: this.history, changes: api.changes, log: app.log.child({ component: 'maintenance' }), options: { historyRetentionDays: config.historyRetentionDays } });
     const { shutdown } = Lifecycle.install({
       // Order and budget: core README "Shutdown order"; forceExitMs is derived in Config, kill_timeout in ecosystem.config.cjs exceeds it.

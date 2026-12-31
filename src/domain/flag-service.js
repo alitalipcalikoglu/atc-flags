@@ -103,9 +103,7 @@ export class FlagService {
         key: input.key, kind: input.kind, description: input.description ?? '', tags: FlagService.#tags(input.tags), archived: 0,
         rollout_salt: randomBytes(8).toString('hex'), prerequisites: JSON.stringify(prerequisites), created_by: actor, created_at: now, updated_at: now,
       });
-      for (const env of this.environments) {
-        this.flags.insertEnv({ key: row.key, env, enabled: input.enabled && !this.protectedEnvs.includes(env) ? 1 : 0, value: JSON.stringify(value), off_value: JSON.stringify(offValue), percentage: 100, rules: '[]', variations: '[]', updated_by: actor, updated_at: now });
-      }
+      for (const env of this.environments) this.#insertState(row, env, { enabled: input.enabled === true && !this.protectedEnvs.includes(env), value, offValue }, actor, now);
       // History records what was stored: a protected environment never starts enabled, whatever was asked.
       const enabledIn = input.enabled ? this.environments.filter((env) => !this.protectedEnvs.includes(env)) : [];
       this.history.record({ key: row.key, action: 'flag.create', actor, after: { kind: row.kind, description: row.description, tags: JSON.parse(row.tags), enabled: enabledIn.length > 0, enabledIn, value, offValue, prerequisites } }, now);
@@ -113,6 +111,33 @@ export class FlagService {
     });
     this.#changed('flag.create', input.key, null, actor);
     return created;
+  }
+
+  /** A flag's first state in an environment. @param {FlagRow} flag @param {string} env @param {{ enabled: boolean, value: unknown, offValue: unknown }} s @param {string} actor @param {number} now */
+  #insertState(flag, env, { enabled, value, offValue }, actor, now) {
+    return this.flags.insertEnv({ key: flag.key, env, enabled: enabled ? 1 : 0, value: JSON.stringify(value), off_value: JSON.stringify(offValue), percentage: 100, rules: '[]', variations: '[]', updated_by: actor, updated_at: now });
+  }
+
+  /**
+   * Give every flag a state in every configured environment, called at start: one that was added to
+   * `FLAGS_ENVIRONMENTS`, or added back after flags were created without it, starts disabled with the
+   * defaults of the flag's kind, like a flag created without values. States that exist are not touched.
+   * @param {number} [now]
+   * @returns {Record<string, number>} states added per environment
+   */
+  addMissingStates(now = Date.now()) {
+    return this.db.transaction(() => {
+      /** @type {Record<string, number>} */
+      const added = {};
+      for (const env of this.environments) {
+        for (const flag of this.flags.withoutEnv(env)) {
+          const row = this.#insertState(flag, env, { enabled: false, value: FlagService.defaultOn(flag.kind), offValue: FlagService.defaultValue(flag.kind) }, 'system', now);
+          this.history.record({ key: flag.key, env, action: 'env.create', actor: 'system', after: FlagService.state(row) }, now);
+          added[env] = (added[env] ?? 0) + 1;
+        }
+      }
+      return added;
+    });
   }
 
   /**

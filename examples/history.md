@@ -19,7 +19,7 @@ fcurl "$FLAGS/v1/flags/checkout.new/history?limit=3"
 }
 ```
 
-Actions: `flag.create`, `flag.update` (description, tags, archived, reshuffle), `flag.delete`, `env.update`, `env.copy`. Paging with `cursor=<nextCursor>`; the cursor is opaque, and one this list did not issue is `400 INVALID_CURSOR`.
+Actions: `flag.create`, `flag.update` (description, tags, archived, reshuffle), `flag.delete`, `env.update`, `env.copy`, `env.create` (actor `system`: the flag got its first state in an environment added to `FLAGS_ENVIRONMENTS`). Paging with `cursor=<nextCursor>`; the cursor is opaque, and one this list did not issue is `400 INVALID_CURSOR`.
 
 Across all flags, newest first:
 

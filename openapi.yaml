@@ -1237,9 +1237,9 @@ components:
       properties:
         seq: { type: integer, description: Position in the history log (log rows expose `seq`, never `id`). }
         key: { type: string, description: "The flag key, or `segment:<key>` for segment actions." }
-        env: { type: [string, "null"], description: "null for flag-level and segment actions; an environment name for env.update/env.copy and change.* rows." }
-        action: { type: string, enum: ["flag.create", "flag.update", "flag.delete", "env.update", "env.copy", "change.requested", "change.rejected", "change.expired", "segment.create", "segment.update", "segment.delete"] }
-        actor: { type: string, description: "The API key id that made the change, or `<key>/<person>` for a signed console actor." }
+        env: { type: [string, "null"], description: "null for flag-level and segment actions; an environment name for env.* and change.* rows. `env.create`: the first state in an environment added to `FLAGS_ENVIRONMENTS` later." }
+        action: { type: string, enum: ["flag.create", "flag.update", "flag.delete", "env.create", "env.update", "env.copy", "change.requested", "change.rejected", "change.expired", "segment.create", "segment.update", "segment.delete"] }
+        actor: { type: string, description: "The API key id that made the change, `<key>/<person>` for a signed console actor, or `system`." }
         before: { description: "Prior state snapshot, or null when there was none (e.g. flag.create)." }
         after: { description: "New state snapshot, or null when the action removed state (e.g. flag.delete)." }
         at: { type: string, format: date-time }

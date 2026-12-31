@@ -34,7 +34,8 @@ Schema (7 migrations in `Database.MIGRATIONS`: v1 the base tables below, v2 the 
   `rollout_salt`, `prerequisites` (JSON array), `created_by`, `created_at`, `updated_at`.
 - `flag_envs` — one row per (flag, environment): `key`, `env`, `enabled`, `value`, `off_value`,
   `percentage`, `rules` (JSON), `variations` (JSON), `version`, `updated_by`, `updated_at`; PK `(key, env)`; index
-  `flag_envs_env(env)`.
+  `flag_envs_env(env)`. At start every flag without a row for a configured environment gets a disabled one
+  (`FlagService.addMissingStates`).
 - `segments` — one row per segment: `key` (PK), `description`, `rules` (JSON, match-only), `version`,
   `created_by`, `created_at`, `updated_by`, `updated_at`.
 - `flag_evals` — latest evaluation time per flag (`key` PK referencing `flags`, `last_at`), flushed with the
